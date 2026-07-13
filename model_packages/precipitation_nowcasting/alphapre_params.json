@@ -1,0 +1,10 @@
+{
+  "input_shape": [128, 128],
+  "dim": 64,
+  "n_layers": 5,
+  "pha_weight": 0.01,
+  "anet_weight": 0.1,
+  "amp_weight": 0.01,
+  "spec_num": 20,
+  "aweight_stop_steps": 5000
+}

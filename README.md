@@ -1,0 +1,476 @@
+# 专用模型后端
+
+`backend_model` 是 weatherProject 中承载气象专用模型推理的独立 FastAPI 服务，默认端口为 `8006`。它负责模型目录、输入校验、模型加载、异步任务、结果持久化和前端可访问的输出资源。
+
+当前已接入的参考实现是 AlphaPre 降水短临预报。后续接入其他模型时，应复用这里的服务边界和任务协议，不要把训练工程直接复制进后端。
+
+## 当前状态
+
+已经实现：
+
+- FastAPI 服务、CORS 和基于角色的接口鉴权；
+- 单进程异步任务队列、状态持久化和取消请求；
+- 模型懒加载与单 GPU 串行推理；
+- AlphaPre 固定 25 帧评估流程；
+- 真实值、预测值、指标、数组和地图图层输出；
+- 任务查询、结果查询和静态资源访问接口；
+- 不依赖生产权重的单元测试。
+
+当前边界：
+
+- `POST /api/model-runs` 的上传校验仍按降水短临的 25 个 NetCDF 文件实现；
+- `ModelTaskManager` 当前绑定一个服务实例；
+- `main.py` 中的模型目录和任务分发尚未抽成完全动态的插件注册表。
+
+因此，新模型的网络代码可以独立封装，但接入第二种业务流程时，仍需显式修改 `main.py` 的注册、上传校验和任务分发。不要只新增一个 `manifest.json` 就认为模型已经接入。
+
+## 提交 GitHub 时保留什么
+
+建议提交：
+
+```text
+backend_model/
+├─ .env.example
+├─ .gitignore
+├─ README.md
+├─ auth.py
+├─ main.py
+├─ task_manager.py
+├─ requirements.txt
+├─ requirements-dev.txt
+├─ run_fixed_nowcast.py
+├─ model_packages/
+├─ model_runtime/
+├─ services/
+└─ tests/
+```
+
+不要提交：
+
+- `.env`、真实密钥和用户凭据；
+- `data/` 中的上传文件、任务状态和业务样例；
+- `outputs/` 中的预测结果、图片、数组和指标；
+- `__pycache__/`、`tests/.tmp/`、日志和覆盖率文件；
+- 普通 Git 无法承载的大模型权重。
+
+当前 AlphaPre 生产权重约 `565.52 MiB`，超过 GitHub 普通单文件 `100 MiB` 限制。它在本机仍是运行必需资产，但已由 `.gitignore` 排除。团队应通过对象存储、Release 资产、部署制品或明确配置的 Git LFS 交付权重。
+
+不要因为权重未提交，就在代码中写入某台机器的绝对路径。统一通过环境变量或部署脚本提供权重位置。
+
+## 目录职责
+
+```text
+backend_model/
+├─ main.py                         # HTTP API、模型目录、上传和任务提交
+├─ auth.py                         # JWT 校验和角色权限
+├─ task_manager.py                 # 队列、状态持久化、取消和服务调用
+├─ model_runtime/                  # 多入口可复用的读取、推理和指标逻辑
+├─ model_packages/
+│  └─ {model_id}/                  # 可部署的网络定义、参数和权重目录
+├─ services/
+│  └─ {model_id}/                  # 业务输入编排、推理适配和结果写出
+├─ tests/                          # 快速单元测试
+├─ data/                           # 运行时生成，不提交
+└─ outputs/                        # 运行时生成，不提交
+```
+
+职责划分原则：
+
+- `model_packages/` 只放推理真正需要的网络定义与配置；
+- `services/` 把业务文件转换为模型张量，并把输出转换为统一结果；
+- `model_runtime/` 只放确实被多个入口复用的能力；
+- `main.py` 处理 HTTP，不编写模型数学逻辑；
+- `task_manager.py` 管理任务状态，不理解具体气象变量；
+- 训练脚本、优化器、训练集和实验日志留在研究仓库。
+
+## 快速启动
+
+### 1. 环境
+
+当前降水短临参考模型使用 Conda 环境 `radar_nowcast`。其他模型可以使用自己的独立环境，但同一个后端进程只能运行在一个 Python 环境中。如果两个模型依赖冲突，应拆成独立服务，而不是强行安装到同一环境。
+
+基础依赖：
+
+```powershell
+conda activate radar_nowcast
+cd backend_model
+python -m pip install -r requirements.txt
+```
+
+测试依赖：
+
+```powershell
+python -m pip install -r requirements-dev.txt
+```
+
+PyTorch 和 CUDA 应按部署机器单独准备，不要让通用 `requirements.txt` 自动覆盖已验证的 GPU 环境。
+
+### 2. 配置
+
+```powershell
+Copy-Item .env.example .env
+```
+
+主要环境变量：
+
+| 变量 | 作用 | 默认值 |
+|---|---|---|
+| `JWT_SECRET` | 与 `backend_auth` 共用的 JWT 密钥 | 开发默认值 |
+| `CORS_ORIGINS` | 允许访问服务的前端来源 | 本地前端端口 |
+| `NOWCAST_CHECKPOINT` | AlphaPre 权重路径 | `model_packages/.../checkpoints/...pt` |
+| `NOWCAST_PARAMS` | AlphaPre 参数文件 | `model_packages/.../alphapre_params.json` |
+| `MODEL_DEVICE` | `auto`、`cuda` 或 `cpu` | `auto` |
+| `MODEL_PRECISION` | `fp32` 或 `fp16` | `fp32` |
+| `MODEL_OUTPUT_DIR` | 模型结果目录 | `outputs/runs` |
+| `MODEL_TASK_DATA_DIR` | 上传文件和任务状态目录 | `data/model_runs` |
+| `MODEL_MAX_FILE_BYTES` | 单文件上传上限 | 100 MiB |
+| `MODEL_MAX_TOTAL_BYTES` | 单任务上传总上限 | 1 GiB |
+| `NOWCAST_NETCDF_ENGINE` | NetCDF 读取引擎 | `netcdf4` |
+| `NOWCAST_FALLBACK_VARIABLE` | 可选备用雷达变量 | 关闭 |
+| `NOWCAST_MIN_VISIBLE_DBZ` | 雷达 WebP 的最低可见值 | `5.0` |
+
+新增模型的环境变量应使用独立前缀，例如 `WIND_*`、`TYPHOON_*`，不要继续堆叠到 `NOWCAST_*` 下。
+
+### 3. 启动
+
+从项目根目录启动：
+
+```powershell
+.\Start-WeatherProject.ps1 -Service backend-model
+```
+
+或手动启动：
+
+```powershell
+conda activate radar_nowcast
+cd backend_model
+python -m uvicorn main:app --host 127.0.0.1 --port 8006
+```
+
+检查：
+
+```text
+GET http://127.0.0.1:8006/api/health
+GET http://127.0.0.1:8006/docs
+```
+
+GPU 模型服务保持单个 Uvicorn worker。多个 worker 会各自加载一份权重，容易耗尽显存。
+
+## 当前 API
+
+```http
+GET  /api/health
+GET  /api/models
+GET  /api/models/{model_id}
+POST /api/model-runs
+GET  /api/model-runs
+GET  /api/model-runs/{run_id}
+GET  /api/model-runs/{run_id}/result
+POST /api/model-runs/{run_id}/cancel
+```
+
+除健康检查外，模型目录、任务和输出资源要求 Bearer Token，且当前要求 `role >= 2`。
+
+任务状态：
+
+- `queued`：等待执行；
+- `running`：正在读取数据或推理；
+- `cancelling`：已请求取消，等待当前推理返回；
+- `succeeded`：成功，可以读取结果；
+- `failed`：失败，查看 `error`；
+- `cancelled`：已取消。
+
+服务重启时，遗留的 `queued` 或 `running` 任务会标记为失败，避免前端永久轮询。
+
+## 当前降水短临参考实现
+
+业务模型 ID：
+
+```text
+precipitation_nowcasting
+```
+
+输入协议：
+
+- 连续 25 个 NetCDF；
+- 前 5 帧作为输入，后 20 帧作为真实值；
+- 相邻时间间隔 360 秒；
+- 默认变量为 `observation.prdt_crf_raw_log`；
+- 输入缩放到 `128×128`，裁剪至 `0–70 dBZ`，再除以 70。
+
+输出目录：
+
+```text
+outputs/runs/{run_name}/
+├─ meta.json
+├─ metrics.json
+├─ lead_metrics.csv
+├─ input_arrays.npz
+├─ truth_arrays.npz
+├─ prediction_arrays.npz
+├─ persistence_arrays.npz
+├─ truth/
+└─ prediction/
+```
+
+WebP 只负责地图显示。默认将低于 `5 dBZ` 的值设为透明，避免模型的极小正值显示成大面积青色；原始预测数组和指标不受显示门槛影响。
+
+固定窗口命令可用于部署前 GPU 回归：
+
+```powershell
+python run_fixed_nowcast.py `
+  --data-dir <25帧数据目录> `
+  --start 20250601131200 `
+  --device cuda `
+  --precision fp32
+```
+
+## 接入其他模型
+
+### 第一步：明确业务契约
+
+编码前先确定：
+
+- 稳定的英文 `model_id`；
+- 输入文件类型、数量、变量、维度、单位和时间连续性；
+- 输出类型、形状、单位、空间范围和时间轴；
+- 是否需要真实值、指标和地图图层；
+- CPU/GPU、精度、显存和并发限制；
+- 权重版本与校验值；
+- 结果保留和清理策略。
+
+不要用临时实验名作为 `model_id`，也不要让 API 根据上传文件名猜模型。
+
+### 第二步：建立模型包
+
+```text
+model_packages/{model_id}/
+├─ __init__.py
+├─ model.py                 # 或少量必要网络文件
+├─ params.json              # 非敏感推理参数
+└─ checkpoints/             # 本地或部署时注入，Git 默认忽略
+```
+
+模型包应满足：
+
+- 可在没有训练仓库的环境中导入；
+- 不在模块导入时立即占用 GPU；
+- 不下载网络资源；
+- 不读取用户上传的 `.pt`、`.pkl` 等可执行权重；
+- 权重由可信部署配置提供；
+- `load_state_dict` 尽量使用 `strict=True`；
+- 对输入和输出 shape 做显式校验。
+
+推荐在 `__init__.py` 暴露一个小型工厂：
+
+```python
+from .model import MyModel
+
+
+def get_model(**params):
+    return MyModel(**params)
+```
+
+### 第三步：建立服务适配器
+
+```text
+services/{model_id}/
+├─ __init__.py
+├─ manifest.json
+├─ service.py
+└─ result_writer.py         # 仅在输出较复杂时需要
+```
+
+`service.py` 负责：
+
+1. 读取并校验业务输入；
+2. 转换为模型张量；
+3. 懒加载模型；
+4. 控制设备、精度和并发；
+5. 执行推理；
+6. 把输出转换成标准结果；
+7. 写入任务独占结果目录。
+
+当前任务管理器调用的是：
+
+```python
+run_dir, result = service.run_fixed_evaluation(
+    data_dir=input_dir,
+    start_timestamp=start_timestamp,
+    run_name=run_id,
+)
+```
+
+如果新模型可以复用这个调用形状，可以在适配器内部解释参数；如果输入完全不同，应同时把 `ModelTaskManager` 的任务参数改成通用 `task_spec`，不要继续给不相关字段赋假值。
+
+服务实例建议采用懒加载：
+
+```python
+class MyModelService:
+    model_id = "my_model"
+
+    def __init__(self, settings):
+        self.settings = settings
+        self._model = None
+        self._inference_lock = threading.Lock()
+
+    def _get_model(self):
+        if self._model is None:
+            self._model = load_trusted_model(self.settings)
+        return self._model
+```
+
+不要在 HTTP 路由中直接 `torch.load`，不要为每个请求重复加载权重。
+
+### 第四步：编写 manifest
+
+示例：
+
+```json
+{
+  "id": "my_model",
+  "name": "模型中文名称",
+  "architecture": "network_name",
+  "version": "v1",
+  "environment": "model_env",
+  "input": {
+    "format": "NetCDF",
+    "file_count": 1,
+    "variables": ["variable_name"]
+  },
+  "output": {
+    "type": "geospatial_grid",
+    "unit": "unit",
+    "supports_evaluation": false
+  }
+}
+```
+
+manifest 是声明和前端展示依据，不代替服务端校验。服务必须再次检查文件数量、扩展名、变量、shape、时间和单位。
+
+### 第五步：注册模型和任务分发
+
+当前需要修改 [main.py](./main.py) 中的以下位置：
+
+1. `MODEL_REGISTRY`：添加目录信息；
+2. 服务实例：创建新模型的 service；
+3. `create_model_run`：按 `model_id` 选择输入校验；
+4. 任务管理器：按 `model_id` 分发到正确 service；
+5. `result_payload`：补齐该模型需要公开的相对资源 URL。
+
+推荐把单服务：
+
+```python
+task_manager = ModelTaskManager(nowcast_service, task_data_dir)
+```
+
+逐步重构为服务表：
+
+```python
+MODEL_SERVICES = {
+    "precipitation_nowcasting": nowcast_service,
+    "my_model": my_model_service,
+}
+```
+
+任务 worker 根据持久化的 `model_id` 查找服务。未知模型必须返回 404 或明确失败，不能回退到另一个模型。
+
+### 第六步：遵守结果协议
+
+所有任务至少生成一个 `meta.json`，建议包含：
+
+```json
+{
+  "status": "succeeded",
+  "model_id": "my_model",
+  "architecture": "network_name",
+  "model_version": "v1",
+  "input_files": [],
+  "output_type": "geospatial_grid",
+  "unit": "unit",
+  "shape": [1, 128, 128],
+  "statistics": {},
+  "assets": []
+}
+```
+
+需要地图时，再增加：
+
+- `extent`：`[west, south, east, north]`；
+- `frames`：每帧的时间、预报时效和相对资源路径；
+- 无坐标轴、无标题、无内嵌色条的透明图层；
+- 明确图像南北方向和缺测透明规则。
+
+资源路径先写成结果目录内的相对路径，由 API 转换为 `/outputs/...` URL。禁止让结果指向结果根目录以外的文件。
+
+### 第七步：测试
+
+至少提供：
+
+- 配置与资产路径校验；
+- 合法输入的 shape 和时间轴测试；
+- 文件缺失、重复、格式错误和变量缺失测试；
+- 模型输出帧数、shape、dtype 和有限值测试；
+- 结果目录与 `meta.json` 测试；
+- 模拟模型或 CPU 的快速任务测试；
+- 一次真实权重、真实环境的端到端 GPU 回归。
+
+快速测试：
+
+```powershell
+conda run -n radar_nowcast python -m unittest discover -s tests -v
+```
+
+单元测试不能依赖 565 MiB 权重或整套业务数据。真实模型回归应使用单独命令或 CI 中受控的 GPU 作业。
+
+## 安全要求
+
+- 权重只从可信服务端路径加载；
+- 上传文件名必须去除路径并限制扩展名；
+- 限制单文件和总上传大小；
+- 输出必须限制在配置的结果根目录；
+- 不把异常堆栈、绝对敏感路径或密钥返回前端；
+- 不让用户通过表单指定任意本地路径、Python 模块或权重文件；
+- 新 API 路径必须加入角色权限规则。
+
+## 常见问题
+
+### 返回 `{"detail":"Bad Request"}`
+
+这通常发生在请求尚未进入模型任务前，例如 multipart 上传体不完整、上传连接中断或请求格式不合法。先检查：
+
+- `backend_model` 是否监听 `127.0.0.1:8006`；
+- 请求是否为 `multipart/form-data`；
+- 字段名是否与接口一致；
+- 文件数量和总大小是否满足当前模型协议；
+- 浏览器 Network 面板和后端终端中的 HTTP 状态与日志。
+
+如果 `data/model_runs/` 中没有生成新的任务目录，错误发生在任务提交之前，不是模型推理失败。
+
+### 启动后显存立即耗尽
+
+确认只启动一个 Uvicorn worker，并检查是否有重复的模型服务进程。不同模型同时常驻时，应评估总显存或改为按需卸载、独立服务。
+
+### 结果上下颠倒
+
+确认数组纬度方向、图片行零所代表的方向以及前端纹理是否再次翻转。每个模型必须在结果写出器中明确坐标方向。
+
+### GitHub 拒绝大文件
+
+普通 GitHub 仓库不能直接接收当前 565.52 MiB 权重。确认权重路径已被 `.gitignore` 命中，并改用制品下载或 Git LFS。仅删除本地权重并不能解决代码中的部署配置问题。
+
+## 接入完成检查清单
+
+- [ ] `model_id` 稳定且与目录、manifest、注册表一致；
+- [ ] 输入格式、数量、变量、单位、shape 和时间规则已校验；
+- [ ] 网络定义不依赖训练仓库；
+- [ ] 权重由可信配置提供且不进入普通 Git；
+- [ ] 模型懒加载，同一进程不重复加载；
+- [ ] GPU 并发受到控制；
+- [ ] 任务按 `model_id` 分发到正确服务；
+- [ ] 结果只写入独占目录并包含 `meta.json`；
+- [ ] 地图范围、方向、单位和缺测规则明确；
+- [ ] API 权限和错误信息完整；
+- [ ] 快速单元测试通过；
+- [ ] 真实环境端到端回归通过；
+- [ ] 提交前确认没有 `.env`、数据、输出、缓存和大权重。

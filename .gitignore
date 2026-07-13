@@ -1,0 +1,24 @@
+# Local configuration and environments
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+tests/.tmp/
+
+# Runtime uploads, task state, generated layers and metrics
+data/
+outputs/
+*.log
+
+# Model weights are runtime assets, not normal Git objects.  Use an artifact
+# store, a release asset, or Git LFS when the team explicitly chooses LFS.
+model_packages/**/checkpoints/*
+!model_packages/**/checkpoints/.gitkeep

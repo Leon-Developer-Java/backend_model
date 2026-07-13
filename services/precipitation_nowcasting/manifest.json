@@ -1,0 +1,26 @@
+{
+  "id": "precipitation_nowcasting",
+  "name": "降水短临预报",
+  "architecture": "alphapre_phaseplus_amp_hier",
+  "version": "ckpt-37440",
+  "checkpoint": "ckpt-37440-model-state.pt",
+  "checkpoint_sha256": "644ac616dd75c656eb259d0965ff95a5e7357f934516ba146b1a028f72db3dc6",
+  "environment": "radar_nowcast",
+  "input": {
+    "format": "NetCDF",
+    "frames_total": 25,
+    "frames_in": 5,
+    "truth_frames": 20,
+    "step_seconds": 360,
+    "variable": "observation.prdt_crf_raw_log",
+    "fallback_enabled": false
+  },
+  "output": {
+    "forecast_frames": 20,
+    "lead_minutes": [6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96, 102, 108, 114, 120],
+    "shape": [128, 128],
+    "unit": "dBZ",
+    "range": [0, 70],
+    "minimum_visible_dbz": 5
+  }
+}
