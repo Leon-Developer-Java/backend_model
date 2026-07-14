@@ -8,9 +8,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from services.precipitation_nowcasting import NowcastService
-
-
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -20,8 +17,8 @@ class TaskNotFoundError(KeyError):
 
 
 class ModelTaskManager:
-    def __init__(self, service: NowcastService, data_root: Path) -> None:
-        self.service = service
+    def __init__(self, services: dict[str, Any], data_root: Path) -> None:
+        self.services = services
         self.data_root = Path(data_root).resolve()
         self.data_root.mkdir(parents=True, exist_ok=True)
         self._tasks: dict[str, dict[str, Any]] = {}
@@ -77,7 +74,7 @@ class ModelTaskManager:
         run_id: str,
         model_id: str,
         input_dir: Path,
-        start_timestamp: str,
+        task_spec: dict[str, Any],
         input_files: list[str],
     ) -> dict[str, Any]:
         record = {
@@ -88,7 +85,7 @@ class ModelTaskManager:
             "submitted_at": utc_now(),
             "started_at": None,
             "finished_at": None,
-            "start_timestamp": start_timestamp,
+            "task_spec": task_spec,
             "input_dir": str(Path(input_dir).resolve()),
             "input_files": input_files,
             "result_dir": None,
@@ -161,10 +158,13 @@ class ModelTaskManager:
                 record["started_at"] = utc_now()
                 self._save(record)
                 try:
+                    service = self.services.get(record["model_id"])
+                    if service is None:
+                        raise ValueError(f"No service registered for model {record['model_id']!r}.")
                     run_dir, _result = await asyncio.to_thread(
-                        self.service.run_fixed_evaluation,
+                        service.run_task,
                         data_dir=Path(record["input_dir"]),
-                        start_timestamp=record["start_timestamp"],
+                        task_spec=dict(record["task_spec"]),
                         run_name=run_id,
                     )
                     if record.get("cancel_requested"):

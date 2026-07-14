@@ -2,7 +2,7 @@
 
 `backend_model` 是 weatherProject 中承载气象专用模型推理的独立 FastAPI 服务，默认端口为 `8006`。它负责模型目录、输入校验、模型加载、异步任务、结果持久化和前端可访问的输出资源。
 
-当前已接入的参考实现是 AlphaPre 降水短临预报。后续接入其他模型时，应复用这里的服务边界和任务协议，不要把训练工程直接复制进后端。
+当前已接入 MotiPre 降水短临预报和吉林省 24 小时覆冰预测。后续接入其他模型时，应复用这里的服务边界和任务协议，不要把训练工程直接复制进后端。
 
 ## 当前状态
 
@@ -11,18 +11,13 @@
 - FastAPI 服务、CORS 和基于角色的接口鉴权；
 - 单进程异步任务队列、状态持久化和取消请求；
 - 模型懒加载与单 GPU 串行推理；
-- AlphaPre 固定 25 帧评估流程；
+- MotiPre 固定 25 帧评估流程；
+- 覆冰预测单文件、24 个连续整点 NetCDF 流程，以及吉林省网格掩膜；
 - 真实值、预测值、指标、数组和地图图层输出；
 - 任务查询、结果查询和静态资源访问接口；
 - 不依赖生产权重的单元测试。
 
-当前边界：
-
-- `POST /api/model-runs` 的上传校验仍按降水短临的 25 个 NetCDF 文件实现；
-- `ModelTaskManager` 当前绑定一个服务实例；
-- `main.py` 中的模型目录和任务分发尚未抽成完全动态的插件注册表。
-
-因此，新模型的网络代码可以独立封装，但接入第二种业务流程时，仍需显式修改 `main.py` 的注册、上传校验和任务分发。不要只新增一个 `manifest.json` 就认为模型已经接入。
+模型按 `model_id` 选择各自的输入校验和运行服务。新增模型仍需在 `main.py` 注册并明确其输入、输出与任务实现；单独添加 `manifest.json` 不会自动完成接入。
 
 ## 提交 GitHub 时保留什么
 
@@ -53,7 +48,7 @@ backend_model/
 - `__pycache__/`、`tests/.tmp/`、日志和覆盖率文件；
 - 普通 Git 无法承载的大模型权重。
 
-当前 AlphaPre 生产权重约 `565.52 MiB`，超过 GitHub 普通单文件 `100 MiB` 限制。它在本机仍是运行必需资产，但已由 `.gitignore` 排除。团队应通过对象存储、Release 资产、部署制品或明确配置的 Git LFS 交付权重。
+当前 MotiPre 生产权重约 `565.52 MiB`，超过 GitHub 普通单文件 `100 MiB` 限制。它在本机仍是运行必需资产，但已由 `.gitignore` 排除。团队应通过对象存储、Release 资产、部署制品或明确配置的 Git LFS 交付权重。
 
 不要因为权重未提交，就在代码中写入某台机器的绝对路径。统一通过环境变量或部署脚本提供权重位置。
 
@@ -87,14 +82,16 @@ backend_model/
 
 ### 1. 环境
 
-当前降水短临参考模型使用 Conda 环境 `radar_nowcast`。其他模型可以使用自己的独立环境，但同一个后端进程只能运行在一个 Python 环境中。如果两个模型依赖冲突，应拆成独立服务，而不是强行安装到同一环境。
+当前阶段使用统一的 Conda 环境 `weather_model`，核心 API、覆冰预测和雷达短临一次性安装、一起运行。环境固定为 Python 3.10 和项目已验证的 Torch 2.3.1 + CUDA 11.8。
 
-基础依赖：
+首次配置：
 
 ```powershell
-conda activate radar_nowcast
+conda create -n weather_model python=3.10 pip -y
+conda activate weather_model
 cd backend_model
-python -m pip install -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
 ```
 
 测试依赖：
@@ -103,7 +100,7 @@ python -m pip install -r requirements.txt
 python -m pip install -r requirements-dev.txt
 ```
 
-PyTorch 和 CUDA 应按部署机器单独准备，不要让通用 `requirements.txt` 自动覆盖已验证的 GPU 环境。
+`requirements.txt` 已包含核心、覆冰、雷达和 CUDA 11.8 版 PyTorch 的完整依赖。当前先保持单环境方案，后续模型增多或出现版本冲突时再拆分。
 
 ### 2. 配置
 
@@ -117,8 +114,8 @@ Copy-Item .env.example .env
 |---|---|---|
 | `JWT_SECRET` | 与 `backend_auth` 共用的 JWT 密钥 | 开发默认值 |
 | `CORS_ORIGINS` | 允许访问服务的前端来源 | 本地前端端口 |
-| `NOWCAST_CHECKPOINT` | AlphaPre 权重路径 | `model_packages/.../checkpoints/...pt` |
-| `NOWCAST_PARAMS` | AlphaPre 参数文件 | `model_packages/.../alphapre_params.json` |
+| `NOWCAST_CHECKPOINT` | MotiPre 权重路径 | `model_packages/.../checkpoints/...pt` |
+| `NOWCAST_PARAMS` | MotiPre 参数文件 | `model_packages/.../motipre_params.json` |
 | `MODEL_DEVICE` | `auto`、`cuda` 或 `cpu` | `auto` |
 | `MODEL_PRECISION` | `fp32` 或 `fp16` | `fp32` |
 | `MODEL_OUTPUT_DIR` | 模型结果目录 | `outputs/runs` |
@@ -128,21 +125,27 @@ Copy-Item .env.example .env
 | `NOWCAST_NETCDF_ENGINE` | NetCDF 读取引擎 | `netcdf4` |
 | `NOWCAST_FALLBACK_VARIABLE` | 可选备用雷达变量 | 关闭 |
 | `NOWCAST_MIN_VISIBLE_DBZ` | 雷达 WebP 的最低可见值 | `5.0` |
+| `ICING_BOUNDARY_FILE` | 吉林省行政边界 GeoJSON | `services/icing_prediction/assets/jilin_boundary.geojson` |
+| `ICING_WIRE_DIAMETER_M` | 覆冰公式线径（米） | `0.026` |
+| `ICING_STEP_SECONDS` | 覆冰逐时积分步长（秒） | `3600` |
+| `ICING_THICK_FACTOR` | 覆冰厚度修正系数 | `1.0` |
 
 新增模型的环境变量应使用独立前缀，例如 `WIND_*`、`TYPHOON_*`，不要继续堆叠到 `NOWCAST_*` 下。
 
+### 覆冰预测输入与结果
+
+选择 `icing_prediction` 时，上传一个覆盖吉林省的 NetCDF 文件。它必须包含连续 24 个逐小时时次，并含有 `t`、`d2m`、`u10`、`clwc`、`ciwc` 数据变量和 `time`、`lat`、`lon` 坐标；`clwc`、`ciwc` 按 1000 hPa 输入约定使用。服务按覆冰公式生成逐时新增量并从第 1 小时开始累计，只输出吉林省范围内 `ice_type != 0` 的点位。每个点位包含经纬度、累计厚度（mm）及覆冰类型，前端在单屏地图上以可悬停的闪烁红点显示。
+
+开发回归样例可用 `tools/download_era5_icing_sample.py` 下载；它是历史 ERA5 数据，不是线上预报来源。线上文件应由调用方提供未来 24 小时气象场。
+
+吉林省边界文件来自 geoBoundaries `gbOpen` 中国 ADM1 数据（boundary ID `CHN-ADM1-43563684`，CC BY 4.0；下载日期 2026-07-13）。
+
 ### 3. 启动
 
-从项目根目录启动：
+手动启动：
 
 ```powershell
-.\Start-WeatherProject.ps1 -Service backend-model
-```
-
-或手动启动：
-
-```powershell
-conda activate radar_nowcast
+conda activate weather_model
 cd backend_model
 python -m uvicorn main:app --host 127.0.0.1 --port 8006
 ```
@@ -418,7 +421,7 @@ MODEL_SERVICES = {
 快速测试：
 
 ```powershell
-conda run -n radar_nowcast python -m unittest discover -s tests -v
+conda run -n weather_model python -m unittest discover -s tests -v
 ```
 
 单元测试不能依赖 565 MiB 权重或整套业务数据。真实模型回归应使用单独命令或 CI 中受控的 GPU 作业。

@@ -313,7 +313,7 @@ class AlphaMixer(nn.Module):
         return xt
 
 
-class AlphaPrePhasePlusAmpHier(nn.Module):
+class MotiPrePhasePlusAmpHier(nn.Module):
     def __init__(self, pre_seq_length, aft_seq_length, input_shape, input_dim,
                  hidden_dim, n_layers, spec_num=20,
                  pha_weight=0.01, anet_weight=0.1, amp_weight=0.01,
@@ -427,7 +427,7 @@ def get_model(
     base_kernel_size=3,
     **kwargs,
 ):
-    return AlphaPrePhasePlusAmpHier(
+    return MotiPrePhasePlusAmpHier(
         pre_seq_length=T_in,
         aft_seq_length=T_out,
         input_shape=input_shape,

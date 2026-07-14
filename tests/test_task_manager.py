@@ -14,13 +14,13 @@ class FakeService:
     def __init__(self, output_root: Path) -> None:
         self.output_root = output_root
 
-    def run_fixed_evaluation(self, *, data_dir: Path, start_timestamp: str, run_name: str):
+    def run_task(self, *, data_dir: Path, task_spec: dict, run_name: str):
         return self.output_root, {"status": "succeeded"}
 
 
 class ModelTaskManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_completes_and_persists_task(self) -> None:
-        manager = ModelTaskManager(FakeService(TEST_ROOT), TEST_ROOT)
+        manager = ModelTaskManager({"precipitation_nowcasting": FakeService(TEST_ROOT)}, TEST_ROOT)
         manager._save = Mock()
         await manager.start()
         try:
@@ -28,7 +28,7 @@ class ModelTaskManagerTests(unittest.IsolatedAsyncioTestCase):
                 run_id="run_test",
                 model_id="precipitation_nowcasting",
                 input_dir=TEST_ROOT,
-                start_timestamp="20250601131200",
+                task_spec={"start_timestamp": "20250601131200"},
                 input_files=["frame.nc"],
             )
             await manager._queue.join()
@@ -40,13 +40,13 @@ class ModelTaskManagerTests(unittest.IsolatedAsyncioTestCase):
             await manager.stop()
 
     async def test_queued_task_can_be_cancelled(self) -> None:
-        manager = ModelTaskManager(FakeService(TEST_ROOT), TEST_ROOT)
+        manager = ModelTaskManager({"precipitation_nowcasting": FakeService(TEST_ROOT)}, TEST_ROOT)
         manager._save = Mock()
         await manager.submit(
             run_id="run_cancel",
             model_id="precipitation_nowcasting",
             input_dir=TEST_ROOT,
-            start_timestamp="20250601131200",
+            task_spec={"start_timestamp": "20250601131200"},
             input_files=["frame.nc"],
         )
         record = manager.cancel("run_cancel")

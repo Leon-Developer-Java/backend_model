@@ -12,7 +12,7 @@ from services.precipitation_nowcasting import NowcastService, NowcastSettings
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run AlphaPre on five input frames and evaluate against the following twenty frames."
+        description="Run MotiPre on five input frames and evaluate against the following twenty frames."
     )
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--start", default="20250601131200")

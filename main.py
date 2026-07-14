@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from auth import install_auth
 from model_runtime.nowcast_runtime import list_records, select_fixed_sequence
+from services.icing_prediction import IcingPredictionService
 from services.precipitation_nowcasting import NowcastService
 from task_manager import ModelTaskManager, TaskNotFoundError
 
@@ -28,7 +29,14 @@ MAX_TOTAL_BYTES = int(os.getenv("MODEL_MAX_TOTAL_BYTES", 1024 * 1024 * 1024))
 
 OUTPUT_STATIC_DIR.mkdir(parents=True, exist_ok=True)
 nowcast_service = NowcastService()
-task_manager = ModelTaskManager(nowcast_service, TASK_DATA_DIR)
+icing_service = IcingPredictionService()
+task_manager = ModelTaskManager(
+    {
+        nowcast_service.model_id: nowcast_service,
+        icing_service.model_id: icing_service,
+    },
+    TASK_DATA_DIR,
+)
 
 
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {
@@ -37,9 +45,8 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "name": "降水短临预报",
         "description": "使用5帧组合反射率预报未来20帧，并支持25帧真实值评估。",
         "status": "available",
-        "architecture": "alphapre_phaseplus_amp_hier",
+        "architecture": "motipre_phaseplus_amp_hier",
         "version": "ckpt-37440",
-        "environment": "radar_nowcast",
         "input": {
             "mode": "fixed_25_frame_evaluation",
             "formats": [".nc"],
@@ -62,12 +69,22 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "id": "icing_prediction",
         "name": "覆冰预测",
         "description": "面向输电线路等场景的覆冰风险预测任务。",
-        "status": "scaffold",
-        "input": {"mode": "multiple_files", "formats": []},
-        "output": {"type": "geospatial_time_series", "implemented": False},
+        "status": "available",
+        "architecture": icing_service.architecture,
+        "version": icing_service.version,
+        "input": {
+            "mode": "single_24_hour_netcdf",
+            "formats": [".nc"],
+            "file_count": 1,
+            "time_steps": 24,
+            "step_seconds": 3600,
+            "variables": ["t", "d2m", "u10", "clwc", "ciwc"],
+            "max_file_bytes": MAX_FILE_BYTES,
+            "max_total_bytes": MAX_TOTAL_BYTES,
+        },
+        "output": {"type": "geospatial_time_series_points", "display_mode": "single_point_markers", "unit": "mm", "task_api_implemented": True},
     },
 }
-
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -124,9 +141,19 @@ def get_task_or_404(run_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="模型任务不存在。") from None
 
 
-async def save_uploaded_frames(run_id: str, files: list[UploadFile]) -> tuple[Path, list[str]]:
-    if len(files) != 25:
-        raise HTTPException(status_code=400, detail=f"固定评估流程要求25个NetCDF文件，当前为{len(files)}个。")
+def model_descriptor(model_id: str) -> dict[str, Any]:
+    model = MODEL_REGISTRY.get(model_id)
+    if model is None:
+        raise HTTPException(status_code=404, detail="专用模型不存在。")
+    item = dict(model)
+    if model_id == nowcast_service.model_id:
+        item.update(nowcast_service.availability())
+    return item
+
+
+async def save_uploaded_files(run_id: str, files: list[UploadFile], expected_count: int) -> tuple[Path, list[str]]:
+    if len(files) != expected_count:
+        raise HTTPException(status_code=400, detail=f"该模型要求{expected_count}个NetCDF文件，当前为{len(files)}个。")
 
     input_dir = TASK_DATA_DIR / run_id / "inputs"
     input_dir.mkdir(parents=True, exist_ok=False)
@@ -150,7 +177,7 @@ async def save_uploaded_frames(run_id: str, files: list[UploadFile]) -> tuple[Pa
                     if file_size > MAX_FILE_BYTES:
                         raise HTTPException(status_code=413, detail=f"文件超过大小限制：{safe_name}")
                     if total_size > MAX_TOTAL_BYTES:
-                        raise HTTPException(status_code=413, detail="25个文件的总大小超过限制。")
+                        raise HTTPException(status_code=413, detail="上传文件总大小超过限制。")
                     output.write(chunk)
             names.append(safe_name)
             await upload.close()
@@ -178,7 +205,7 @@ def result_payload(run_id: str) -> dict[str, Any]:
     relative_run_dir = run_dir.resolve().relative_to(OUTPUT_STATIC_DIR).as_posix()
     base_url = f"/outputs/{relative_run_dir}/"
     for frame in result.get("frames", []):
-        for key in ("truth_url", "prediction_url"):
+        for key in ("truth_url", "prediction_url", "points_url"):
             if frame.get(key) and not str(frame[key]).startswith("/"):
                 frame[key] = base_url + frame[key]
     for key in (
@@ -187,6 +214,7 @@ def result_payload(run_id: str) -> dict[str, Any]:
         "input_arrays_url",
         "truth_arrays_url",
         "prediction_arrays_url",
+        "icing_arrays_url",
     ):
         if result.get(key) and not str(result[key]).startswith("/"):
             result[key] = base_url + result[key]
@@ -205,8 +233,8 @@ def health() -> dict[str, Any]:
         {
             "status": "online",
             "mode": "async_task_service",
-            "model_environment": "radar_nowcast",
             "model_device": nowcast_service.device,
+            "nowcast": nowcast_service.availability(),
             "queue_size": task_manager.queue_size,
         }
     )
@@ -214,15 +242,12 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/models")
 def list_models() -> dict[str, Any]:
-    return ok({"items": list(MODEL_REGISTRY.values())})
+    return ok({"items": [model_descriptor(model_id) for model_id in MODEL_REGISTRY]})
 
 
 @app.get("/api/models/{model_id}")
 def get_model(model_id: str) -> dict[str, Any]:
-    model = MODEL_REGISTRY.get(model_id)
-    if model is None:
-        raise HTTPException(status_code=404, detail="专用模型不存在。")
-    return ok(model)
+    return ok(model_descriptor(model_id))
 
 
 @app.post("/api/model-runs", status_code=202)
@@ -231,25 +256,33 @@ async def create_model_run(
     files: list[UploadFile] = File(...),
     start_timestamp: str | None = Form(None),
 ) -> dict[str, Any]:
-    model = MODEL_REGISTRY.get(model_id)
-    if model is None:
-        raise HTTPException(status_code=404, detail="专用模型不存在。")
-    if model_id != "precipitation_nowcasting" or model["status"] != "available":
+    model = model_descriptor(model_id)
+    if model["status"] != "available":
         raise HTTPException(status_code=501, detail="该模型的任务运行时尚未接入。")
 
     run_id = f"run_{uuid.uuid4().hex}"
-    input_dir, names = await save_uploaded_frames(run_id, files)
+    expected_count = int(model["input"].get("file_count", 25))
+    input_dir, names = await save_uploaded_files(run_id, files, expected_count)
     try:
-        records = list_records(input_dir)
-        selected_start = start_timestamp or records[0].stamp
-        selected = select_fixed_sequence(
-            records,
-            start_timestamp=selected_start,
-            total_frames=25,
-            expected_step_seconds=360,
-        )
-        if len(records) != len(selected):
-            raise ValueError("上传目录必须恰好包含指定连续窗口的25帧数据。")
+        if model_id == "precipitation_nowcasting":
+            records = list_records(input_dir)
+            selected_start = start_timestamp or records[0].stamp
+            selected = select_fixed_sequence(
+                records,
+                start_timestamp=selected_start,
+                total_frames=25,
+                expected_step_seconds=360,
+            )
+            if len(records) != len(selected):
+                raise ValueError("上传目录必须恰好包含指定连续窗口的25帧数据。")
+            task_spec = {"start_timestamp": selected_start}
+            input_files = [record.path.name for record in selected]
+        elif model_id == "icing_prediction":
+            icing_service.validate_input(input_dir / names[0])
+            task_spec = {"input_file": names[0]}
+            input_files = names
+        else:
+            raise ValueError(f"未配置模型任务校验：{model_id}")
     except Exception as exc:
         shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -258,8 +291,8 @@ async def create_model_run(
         run_id=run_id,
         model_id=model_id,
         input_dir=input_dir,
-        start_timestamp=selected_start,
-        input_files=[record.path.name for record in selected],
+        task_spec=task_spec,
+        input_files=input_files,
     )
     return ok(task, message="任务已进入模型队列。")
 

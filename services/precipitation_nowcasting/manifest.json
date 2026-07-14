@@ -1,11 +1,10 @@
 {
   "id": "precipitation_nowcasting",
   "name": "降水短临预报",
-  "architecture": "alphapre_phaseplus_amp_hier",
+  "architecture": "motipre_phaseplus_amp_hier",
   "version": "ckpt-37440",
   "checkpoint": "ckpt-37440-model-state.pt",
   "checkpoint_sha256": "644ac616dd75c656eb259d0965ff95a5e7357f934516ba146b1a028f72db3dc6",
-  "environment": "radar_nowcast",
   "input": {
     "format": "NetCDF",
     "frames_total": 25,

@@ -1,4 +1,4 @@
-"""Shared runtime for the AlphaPre radar nowcasting model.
+"""Shared runtime for the MotiPre radar nowcasting model.
 
 This module contains only reusable model-serving behavior. CLI argument parsing,
 HTTP handling, task persistence, and presentation-specific comparison figures

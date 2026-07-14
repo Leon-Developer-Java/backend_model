@@ -1,4 +1,4 @@
-"""Backend adapter for the fixed 25-frame AlphaPre evaluation workflow."""
+"""Backend adapter for the fixed 25-frame MotiPre evaluation workflow."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ class NowcastSettings:
             BACKEND_DIR,
             os.getenv(
                 "NOWCAST_PARAMS",
-                "model_packages/precipitation_nowcasting/alphapre_params.json",
+                "model_packages/precipitation_nowcasting/motipre_params.json",
             ),
         )
         output_root = _resolve_from(
@@ -76,8 +76,8 @@ class NowcastSettings:
             min_visible_dbz=float(os.getenv("NOWCAST_MIN_VISIBLE_DBZ", "5.0")),
         )
 
-    def validate(self) -> None:
-        if not self.checkpoint.is_file():
+    def validate(self, *, require_checkpoint: bool = True) -> None:
+        if require_checkpoint and not self.checkpoint.is_file():
             raise FileNotFoundError(f"NOWCAST_CHECKPOINT does not exist: {self.checkpoint}")
         if not self.params.is_file():
             raise FileNotFoundError(f"NOWCAST_PARAMS does not exist: {self.params}")
@@ -91,12 +91,12 @@ class NowcastService:
     """Loads the model once and serializes inference on the single local GPU."""
 
     model_id = "precipitation_nowcasting"
-    architecture = "alphapre_phaseplus_amp_hier"
+    architecture = "motipre_phaseplus_amp_hier"
     version = "ckpt-37440"
 
     def __init__(self, settings: NowcastSettings | None = None) -> None:
         self.settings = settings or NowcastSettings.from_env()
-        self.settings.validate()
+        self.settings.validate(require_checkpoint=False)
 
         from model_runtime.nowcast_runtime import resolve_device
 
@@ -111,10 +111,16 @@ class NowcastService:
 
     def _get_model(self) -> Any:
         if self._model is None:
+            self.settings.validate()
             from model_runtime.nowcast_runtime import load_nowcast_model
 
             self._model = load_nowcast_model(self.settings, self._device)
         return self._model
+
+    def availability(self) -> dict[str, str]:
+        if not self.settings.checkpoint.is_file():
+            return {"status": "missing_assets", "detail": f"缺少雷达权重：{self.settings.checkpoint.name}"}
+        return {"status": "available", "detail": f"运行设备：{self.device}"}
 
     def _get_checkpoint_sha256(self) -> str:
         if self._checkpoint_sha256 is None:
@@ -124,6 +130,19 @@ class NowcastService:
                     digest.update(chunk)
             self._checkpoint_sha256 = digest.hexdigest()
         return self._checkpoint_sha256
+
+    def run_task(
+        self,
+        *,
+        data_dir: Path,
+        task_spec: dict[str, Any],
+        run_name: str,
+    ) -> tuple[Path, dict[str, Any]]:
+        return self.run_fixed_evaluation(
+            data_dir=data_dir,
+            start_timestamp=str(task_spec["start_timestamp"]),
+            run_name=run_name,
+        )
 
     def run_fixed_evaluation(
         self,

@@ -1,4 +1,4 @@
-"""AlphaPre precipitation-nowcasting backend adapter."""
+"""MotiPre precipitation-nowcasting backend adapter."""
 
 from .service import NowcastService, NowcastSettings
 
