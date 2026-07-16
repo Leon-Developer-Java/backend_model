@@ -136,6 +136,33 @@ class IcingPredictionService:
             "extent": [float(longitudes.min()), float(latitudes.min()), float(longitudes.max()), float(latitudes.max())],
             "shape": [int(latitudes.size), int(longitudes.size)],
             "unit": "mm",
+            "field_info": {
+                "name_zh": "累计覆冰厚度",
+                "raw_name": "cumulative_ice_thickness_mm",
+                "unit": "mm",
+                "description": "从首个输入时次开始逐小时累计的覆冰厚度。",
+            },
+            "time_range": {
+                "input_start": times[0],
+                "input_end": times[-1],
+                "forecast_start": times[0],
+                "forecast_end": times[-1],
+            },
+            "spatial_range": {
+                "extent": [float(longitudes.min()), float(latitudes.min()), float(longitudes.max()), float(latitudes.max())],
+                "description": "吉林省行政区范围",
+            },
+            "quality": {
+                "file_count": 1,
+                "time_continuity": "passed",
+                "variable_consistency": "passed",
+                "valid_grid_percent": round(float(valid.mean() * 100.0), 3),
+                "warnings": [],
+            },
+            "provenance": {
+                "source": "用户上传的24小时气象场 NetCDF",
+                "input_format": "NetCDF",
+            },
             "ice_thickness_semantics": "cumulative_from_first_input_hour",
             "input_variable_units": units,
             "formula": {"source": "IceCoatingModel supplied by user", "cloud_water_pressure_level_hpa": "1000", "wire_d_m": self.settings.wire_d, "step_seconds": self.settings.dt_seconds, "thick_factor": self.settings.thick_factor},

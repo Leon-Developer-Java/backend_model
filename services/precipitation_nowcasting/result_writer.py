@@ -157,6 +157,8 @@ def build_business_summaries(
                         "key": "intensity",
                         "label": "主要回波强度",
                         "value": intensity,
+                        "numeric_value": round(representative, 3),
+                        "unit": "dBZ",
                         "detail": f"最大 {maximum:.1f} dBZ",
                         "trend": intensity_trend,
                     },
@@ -164,6 +166,8 @@ def build_business_summaries(
                         "key": "coverage",
                         "label": "回波网格覆盖",
                         "value": f"{coverage:.1f}%",
+                        "numeric_value": round(coverage, 3),
+                        "unit": "%",
                         "detail": coverage_text,
                         "trend": coverage_trend,
                     },
@@ -171,6 +175,8 @@ def build_business_summaries(
                         "key": "strong_echo",
                         "label": "强回波网格",
                         "value": f"{strong_coverage:.1f}%",
+                        "numeric_value": round(strong_coverage, 3),
+                        "unit": "%",
                         "detail": "40 dBZ 及以上",
                         "trend": "stable",
                     },
@@ -180,6 +186,23 @@ def build_business_summaries(
         )
         previous = frame
     return summaries
+
+
+def business_chart_series(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    definitions = (
+        ("coverage", "回波覆盖率", "%", "#3b82f6"),
+        ("intensity", "主要回波强度", "dBZ", "#f59e0b"),
+        ("strong_echo", "强回波占比", "%", "#ef4444"),
+    )
+    result: list[dict[str, Any]] = []
+    for key, label, unit, color in definitions:
+        values: list[float | None] = []
+        for summary in summaries:
+            item = next((entry for entry in summary.get("items", []) if entry.get("key") == key), None)
+            value = item.get("numeric_value") if item else None
+            values.append(float(value) if value is not None else None)
+        result.append({"key": key, "label": label, "unit": unit, "color": color, "values": values})
+    return result
 
 
 def write_forecast_result(
@@ -238,6 +261,12 @@ def write_forecast_result(
         "status": "succeeded",
         "forecast_times": valid_times,
         "frames": frame_entries,
+        "chart_series": business_chart_series(summaries),
+        "presentation": {
+            "map_layers": [{"key": "prediction", "label": "未来降水预报", "unit": "dBZ"}],
+            "chart_title": "未来两小时回波趋势",
+            "conclusion_source": "frames[].summary",
+        },
         "input_arrays_url": "input_arrays.npz",
         "prediction_arrays_url": "prediction_arrays.npz",
     }
@@ -320,6 +349,37 @@ def write_evaluation_result(
         **metadata,
         "status": "succeeded",
         "frames": frame_entries,
+        "chart_series": [
+            {
+                "key": "mae",
+                "label": "平均绝对误差",
+                "unit": "dBZ",
+                "color": "#3b82f6",
+                "values": [row.get("model_mae") for row in metric_rows],
+            },
+            {
+                "key": "rmse",
+                "label": "均方根误差",
+                "unit": "dBZ",
+                "color": "#f59e0b",
+                "values": [row.get("model_rmse") for row in metric_rows],
+            },
+            {
+                "key": "csi20",
+                "label": "20 dBZ 命中评分",
+                "unit": "%",
+                "color": "#22c55e",
+                "values": [None if row.get("model_csi_20dbz") is None else row["model_csi_20dbz"] * 100.0 for row in metric_rows],
+            },
+        ],
+        "presentation": {
+            "map_layers": [
+                {"key": "truth", "label": "真实值", "unit": "dBZ"},
+                {"key": "prediction", "label": "预测值", "unit": "dBZ"},
+            ],
+            "chart_title": "误差随预报时效变化",
+            "conclusion_source": "metrics_summary",
+        },
         "metrics_url": "metrics.json",
         "lead_metrics_url": "lead_metrics.csv",
         "input_arrays_url": "input_arrays.npz",

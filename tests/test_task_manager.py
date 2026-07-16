@@ -18,6 +18,11 @@ class FakeService:
         return self.output_root, {"status": "succeeded"}
 
 
+class FailingService:
+    def run_task(self, *, data_dir: Path, task_spec: dict, run_name: str):
+        raise RuntimeError("inference failed")
+
+
 class ModelTaskManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_completes_and_persists_task(self) -> None:
         manager = ModelTaskManager({"precipitation_nowcasting": FakeService(TEST_ROOT)}, TEST_ROOT)
@@ -52,6 +57,26 @@ class ModelTaskManagerTests(unittest.IsolatedAsyncioTestCase):
         record = manager.cancel("run_cancel")
         self.assertEqual("cancelled", record["status"])
         self.assertEqual(100, record["progress"])
+
+    async def test_worker_reports_retryable_failure_stage(self) -> None:
+        manager = ModelTaskManager({"precipitation_nowcasting": FailingService()}, TEST_ROOT)
+        manager._save = Mock()
+        await manager.start()
+        try:
+            await manager.submit(
+                run_id="run_failure",
+                model_id="precipitation_nowcasting",
+                input_dir=TEST_ROOT,
+                task_spec={"run_mode": "forecast"},
+                input_files=["frame.nc"],
+            )
+            await manager._queue.join()
+            record = manager.get("run_failure")
+            self.assertEqual("failed", record["status"])
+            self.assertEqual("model_execution", record["error_stage"])
+            self.assertIn("inference failed", record["error"])
+        finally:
+            await manager.stop()
 
 
 if __name__ == "__main__":

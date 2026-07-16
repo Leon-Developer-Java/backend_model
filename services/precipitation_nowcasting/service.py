@@ -231,6 +231,33 @@ class NowcastService:
             "z_range": [0.0, self.settings.z_max],
             "input_variable": used_variable,
             "variable_counts": variable_counts,
+            "field_info": {
+                "name_zh": "组合反射率",
+                "raw_name": used_variable,
+                "unit": "dBZ",
+                "description": "表示雷达回波强弱，数值越大通常代表降水回波越强。",
+            },
+            "time_range": {
+                "input_start": selected[0].display_time,
+                "input_end": selected[-1].display_time,
+                "forecast_start": valid_times[0],
+                "forecast_end": valid_times[-1],
+            },
+            "spatial_range": {
+                "extent": extent,
+                "description": "上传雷达数据覆盖范围",
+            },
+            "quality": {
+                "file_count": len(selected),
+                "time_continuity": "passed",
+                "spatial_consistency": "passed",
+                "variable_consistency": "passed",
+                "warnings": [],
+            },
+            "provenance": {
+                "source": "用户上传的雷达组合反射率 NetCDF",
+                "input_format": "NetCDF",
+            },
             "preprocessing": {
                 "non_finite_fill": 0.0,
                 "non_finite_semantics": "no_echo_or_undetected",
@@ -350,6 +377,33 @@ class NowcastService:
             "z_range": [0.0, self.settings.z_max],
             "input_variable": used_variable,
             "variable_counts": variable_counts,
+            "field_info": {
+                "name_zh": "组合反射率",
+                "raw_name": used_variable,
+                "unit": "dBZ",
+                "description": "表示雷达回波强弱；评估模式使用后20帧作为未来真实值。",
+            },
+            "time_range": {
+                "input_start": input_records[0].display_time,
+                "input_end": input_records[-1].display_time,
+                "forecast_start": target_records[0].display_time,
+                "forecast_end": target_records[-1].display_time,
+            },
+            "spatial_range": {
+                "extent": extent,
+                "description": "上传雷达数据覆盖范围",
+            },
+            "quality": {
+                "file_count": len(selected),
+                "time_continuity": "passed",
+                "spatial_consistency": "passed",
+                "variable_consistency": "passed",
+                "warnings": [],
+            },
+            "provenance": {
+                "source": "用户上传的雷达组合反射率 NetCDF",
+                "input_format": "NetCDF",
+            },
             "preprocessing": {
                 "non_finite_fill": 0.0,
                 "non_finite_semantics": "no_echo_or_undetected",

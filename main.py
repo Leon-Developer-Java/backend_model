@@ -77,6 +77,11 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
                 "default": False,
             },
         },
+        "parameters": [
+            {"key": "frames_in", "label": "历史输入", "value": 5, "unit": "帧", "editable": False, "description": "模型固定输入长度"},
+            {"key": "frames_out", "label": "预报长度", "value": 20, "unit": "帧", "editable": False, "description": "未来两小时共20个时次"},
+            {"key": "step_minutes", "label": "时间间隔", "value": 6, "unit": "分钟", "editable": False, "description": "相邻输入与输出时次间隔"},
+        ],
     },
     "icing_prediction": {
         "id": "icing_prediction",
@@ -104,6 +109,10 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
                 "default": True,
             }
         },
+        "parameters": [
+            {"key": "time_steps", "label": "预报长度", "value": 24, "unit": "小时", "editable": False, "description": "固定24个逐小时时次"},
+            {"key": "output_unit", "label": "结果单位", "value": "mm", "unit": "", "editable": False, "description": "累计覆冰厚度"},
+        ],
     },
 }
 
@@ -223,6 +232,16 @@ def result_payload(run_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail="任务结果元数据缺失。")
 
     result = json.loads(meta_file.read_text(encoding="utf-8"))
+    provenance = dict(result.get("provenance") or {})
+    provenance.update(
+        {
+            "submitted_at": record.get("submitted_at"),
+            "started_at": record.get("started_at"),
+            "finished_at": record.get("finished_at"),
+            "inference_seconds": result.get("inference_seconds"),
+        }
+    )
+    result["provenance"] = provenance
     relative_run_dir = run_dir.resolve().relative_to(OUTPUT_STATIC_DIR).as_posix()
     base_url = f"/outputs/{relative_run_dir}/"
     for frame in result.get("frames", []):

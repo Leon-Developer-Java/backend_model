@@ -179,6 +179,7 @@ class ModelTaskManager:
                     record["status"] = "failed"
                     record["progress"] = 100
                     record["finished_at"] = utc_now()
+                    record["error_stage"] = "model_execution"
                     record["error"] = str(exc)
                 self._save(record)
             finally:

@@ -215,6 +215,18 @@ outputs/runs/{run_name}/
 
 业务预报的每个 `frames[]` 条目包含 `valid_time`、`lead_minutes`、`prediction_url` 和面向页面展示的 `summary`。其中 `summary` 提供回波强度、网格覆盖、变化趋势和关注提示，不依赖真实值。
 
+为了让前端按“地图、图表、文字结论、数据来源”稳定展示，当前结果还包含：
+
+- `field_info`：中文名称、原始字段名、单位和简要解释；
+- `time_range`：输入和预报的起止时间；
+- `spatial_range`：经纬度范围和业务区域说明；
+- `quality`：时间连续、空间一致、变量一致等输入质量检查；
+- `provenance`：数据来源、提交时间、开始时间、完成时间和推理耗时；
+- `chart_series`：前端趋势图直接使用的中文序列；
+- `presentation`：地图图层名称、图表标题和结论来源。
+
+`GET /api/model-runs/{run_id}/result` 会使用任务记录补齐 `provenance` 中的运行时间。模型 service 只需要写入数据来源和模型自身能够确定的元数据。
+
 评估模式输出目录：
 
 ```text
@@ -418,6 +430,8 @@ MODEL_SERVICES = {
 - `frames`：每帧的时间、预报时效和相对资源路径；
 - 无坐标轴、无标题、无内嵌色条的透明图层；
 - 明确图像南北方向和缺测透明规则。
+
+面向业务页面时，建议同时提供 `field_info`、`time_range`、`spatial_range`、`quality` 和 `provenance`。可绘制时间序列的模型应提供 `chart_series`，避免前端解析带单位的展示字符串。
 
 资源路径先写成结果目录内的相对路径，由 API 转换为 `/outputs/...` URL。禁止让结果指向结果根目录以外的文件。
 
