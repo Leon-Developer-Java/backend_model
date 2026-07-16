@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,7 +18,11 @@ from model_runtime.nowcast_runtime import (
     FrameRecord,
     select_fixed_sequence,
 )
-from services.precipitation_nowcasting.result_writer import radar_rgba
+from services.precipitation_nowcasting.result_writer import (
+    build_business_summaries,
+    radar_rgba,
+    write_forecast_result,
+)
 
 
 class FixedSequenceTests(unittest.TestCase):
@@ -45,6 +51,16 @@ class FixedSequenceTests(unittest.TestCase):
         self.assertEqual("20250601131200", selected[0].stamp)
         self.assertEqual("20250601153600", selected[-1].stamp)
 
+    def test_selects_exact_5_frame_forecast_input(self) -> None:
+        selected = select_fixed_sequence(
+            self.make_records(),
+            start_timestamp="20250601131200",
+            total_frames=5,
+            expected_step_seconds=360,
+        )
+        self.assertEqual(5, len(selected))
+        self.assertEqual("20250601133600", selected[-1].stamp)
+
     def test_rejects_time_gap(self) -> None:
         with self.assertRaisesRegex(ValueError, "not continuous"):
             select_fixed_sequence(
@@ -72,6 +88,49 @@ class RadarPreprocessingTests(unittest.TestCase):
         rgba = radar_rgba(values, valid_mask)
 
         np.testing.assert_array_equal(rgba[..., 3], [[0, 0, 235, 0]])
+
+    def test_business_summary_describes_coverage_and_trend(self) -> None:
+        reference = np.zeros((4, 4), dtype=np.float32)
+        prediction = np.stack(
+            [
+                np.full((4, 4), 20.0, dtype=np.float32),
+                np.full((4, 4), 45.0, dtype=np.float32),
+            ]
+        )
+
+        summaries = build_business_summaries(prediction, reference_dbz=reference)
+
+        self.assertEqual(2, len(summaries))
+        self.assertEqual("up", summaries[0]["items"][1]["trend"])
+        self.assertEqual("high", summaries[1]["severity"])
+        self.assertIn("较强回波", summaries[1]["headline"])
+
+    def test_forecast_result_contains_no_truth_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output_root = Path(directory)
+            input_dbz = np.zeros((5, 4, 4), dtype=np.float32)
+            prediction_dbz = np.full((2, 4, 4), 20.0, dtype=np.float32)
+            metadata = {
+                "run_mode": "forecast",
+                "input_times": [f"2025-06-01 13:{12 + index * 6:02d}:00" for index in range(5)],
+                "expected_step_seconds": 360,
+            }
+
+            run_dir, result = write_forecast_result(
+                output_root=output_root,
+                run_name="forecast_test",
+                metadata=metadata,
+                input_dbz=input_dbz,
+                prediction_dbz=prediction_dbz,
+                valid_times=["2025-06-01 13:42:00", "2025-06-01 13:48:00"],
+            )
+
+            self.assertEqual("forecast", result["run_mode"])
+            self.assertNotIn("truth_arrays_url", result)
+            self.assertNotIn("truth_url", result["frames"][0])
+            self.assertIn("summary", result["frames"][0])
+            stored = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(2, len(stored["frames"]))
 
 
 if __name__ == "__main__":

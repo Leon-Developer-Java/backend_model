@@ -7,12 +7,24 @@
   "checkpoint_sha256": "644ac616dd75c656eb259d0965ff95a5e7357f934516ba146b1a028f72db3dc6",
   "input": {
     "format": "NetCDF",
-    "frames_total": 25,
+    "default_mode": "forecast",
+    "frames_total": 5,
     "frames_in": 5,
-    "truth_frames": 20,
     "step_seconds": 360,
     "variable": "observation.prdt_crf_raw_log",
     "fallback_enabled": false
+  },
+  "run_modes": {
+    "forecast": {
+      "file_count": 5,
+      "description": "5 history frames to 20 future forecast frames"
+    },
+    "evaluation": {
+      "file_count": 25,
+      "frames_in": 5,
+      "truth_frames": 20,
+      "description": "5 history frames plus 20 truth frames for offline evaluation"
+    }
   },
   "output": {
     "forecast_frames": 20,

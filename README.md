@@ -11,7 +11,7 @@
 - FastAPI 服务、CORS 和基于角色的接口鉴权；
 - 单进程异步任务队列、状态持久化和取消请求；
 - 模型懒加载与单 GPU 串行推理；
-- MotiPre 固定 25 帧评估流程；
+- MotiPre 默认 5 帧历史输入的业务预报，以及可选的 25 帧离线评估流程；
 - 覆冰预测单文件、24 个连续整点 NetCDF 流程，以及吉林省网格掩膜；
 - 真实值、预测值、指标、数组和地图图层输出；
 - 任务查询、结果查询和静态资源访问接口；
@@ -174,6 +174,8 @@ POST /api/model-runs/{run_id}/cancel
 
 除健康检查外，模型目录、任务和输出资源要求 Bearer Token，且当前要求 `role >= 2`。
 
+`POST /api/model-runs` 使用 multipart 表单。通用字段为 `model_id`、`run_mode`、`files`，雷达序列还可以传 `start_timestamp`。未传 `run_mode` 时默认为 `forecast`；模型支持的模式和每种模式的文件数由 `GET /api/models` 返回的 `run_modes` 声明。
+
 任务状态：
 
 - `queued`：等待执行；
@@ -193,15 +195,27 @@ POST /api/model-runs/{run_id}/cancel
 precipitation_nowcasting
 ```
 
-输入协议：
+运行模式：
 
-- 连续 25 个 NetCDF；
-- 前 5 帧作为输入，后 20 帧作为真实值；
+- `forecast`（默认）：连续 5 个历史 NetCDF，直接生成未来 20 帧，不需要未来真实值；
+- `evaluation`：连续 25 个 NetCDF，前 5 帧推理，后 20 帧作为真实值并计算指标；
 - 相邻时间间隔 360 秒；
 - 默认变量为 `observation.prdt_crf_raw_log`；
 - 输入缩放到 `128×128`，裁剪至 `0–70 dBZ`，再除以 70。
 
-输出目录：
+业务预报输出目录：
+
+```text
+outputs/runs/{run_name}/
+├─ meta.json
+├─ input_arrays.npz
+├─ prediction_arrays.npz
+└─ prediction/
+```
+
+业务预报的每个 `frames[]` 条目包含 `valid_time`、`lead_minutes`、`prediction_url` 和面向页面展示的 `summary`。其中 `summary` 提供回波强度、网格覆盖、变化趋势和关注提示，不依赖真实值。
+
+评估模式输出目录：
 
 ```text
 outputs/runs/{run_name}/
@@ -388,6 +402,7 @@ MODEL_SERVICES = {
   "model_id": "my_model",
   "architecture": "network_name",
   "model_version": "v1",
+  "run_mode": "forecast",
   "input_files": [],
   "output_type": "geospatial_grid",
   "unit": "unit",

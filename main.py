@@ -48,21 +48,34 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "architecture": "motipre_phaseplus_amp_hier",
         "version": "ckpt-37440",
         "input": {
-            "mode": "fixed_25_frame_evaluation",
+            "mode": "forecast",
             "formats": [".nc"],
-            "frames_total": 25,
+            "frames_total": 5,
             "frames_in": 5,
-            "truth_frames": 20,
             "step_seconds": 360,
             "variable": "observation.prdt_crf_raw_log",
             "max_file_bytes": MAX_FILE_BYTES,
             "max_total_bytes": MAX_TOTAL_BYTES,
         },
         "output": {
-            "type": "geospatial_time_series_comparison",
+            "type": "geospatial_time_series_forecast",
             "forecast_frames": 20,
             "unit": "dBZ",
             "task_api_implemented": True,
+        },
+        "run_modes": {
+            "forecast": {
+                "label": "业务预报",
+                "description": "上传5帧历史观测，生成未来20帧预报。",
+                "file_count": 5,
+                "default": True,
+            },
+            "evaluation": {
+                "label": "模型评估",
+                "description": "上传5帧历史观测和20帧未来真实值，生成对比与指标。",
+                "file_count": 25,
+                "default": False,
+            },
         },
     },
     "icing_prediction": {
@@ -83,6 +96,14 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
             "max_total_bytes": MAX_TOTAL_BYTES,
         },
         "output": {"type": "geospatial_time_series_points", "display_mode": "single_point_markers", "unit": "mm", "task_api_implemented": True},
+        "run_modes": {
+            "forecast": {
+                "label": "业务预报",
+                "description": "运行24小时覆冰预测。",
+                "file_count": 1,
+                "default": True,
+            }
+        },
     },
 }
 
@@ -255,13 +276,18 @@ async def create_model_run(
     model_id: str = Form(...),
     files: list[UploadFile] = File(...),
     start_timestamp: str | None = Form(None),
+    run_mode: str = Form("forecast"),
 ) -> dict[str, Any]:
     model = model_descriptor(model_id)
     if model["status"] != "available":
         raise HTTPException(status_code=501, detail="该模型的任务运行时尚未接入。")
 
+    mode = model.get("run_modes", {}).get(run_mode)
+    if mode is None:
+        raise HTTPException(status_code=400, detail=f"该模型不支持运行模式：{run_mode}")
+
     run_id = f"run_{uuid.uuid4().hex}"
-    expected_count = int(model["input"].get("file_count", 25))
+    expected_count = int(mode.get("file_count", model["input"].get("file_count", 1)))
     input_dir, names = await save_uploaded_files(run_id, files, expected_count)
     try:
         if model_id == "precipitation_nowcasting":
@@ -270,16 +296,16 @@ async def create_model_run(
             selected = select_fixed_sequence(
                 records,
                 start_timestamp=selected_start,
-                total_frames=25,
+                total_frames=expected_count,
                 expected_step_seconds=360,
             )
             if len(records) != len(selected):
-                raise ValueError("上传目录必须恰好包含指定连续窗口的25帧数据。")
-            task_spec = {"start_timestamp": selected_start}
+                raise ValueError(f"上传目录必须恰好包含指定连续窗口的{expected_count}帧数据。")
+            task_spec = {"start_timestamp": selected_start, "run_mode": run_mode}
             input_files = [record.path.name for record in selected]
         elif model_id == "icing_prediction":
             icing_service.validate_input(input_dir / names[0])
-            task_spec = {"input_file": names[0]}
+            task_spec = {"input_file": names[0], "run_mode": run_mode}
             input_files = names
         else:
             raise ValueError(f"未配置模型任务校验：{model_id}")

@@ -1,4 +1,4 @@
-"""Backend adapter for the fixed 25-frame MotiPre evaluation workflow."""
+"""Backend adapter for operational and evaluation MotiPre workflows."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import hashlib
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -138,10 +138,128 @@ class NowcastService:
         task_spec: dict[str, Any],
         run_name: str,
     ) -> tuple[Path, dict[str, Any]]:
-        return self.run_fixed_evaluation(
-            data_dir=data_dir,
-            start_timestamp=str(task_spec["start_timestamp"]),
-            run_name=run_name,
+        run_mode = str(task_spec.get("run_mode", "forecast"))
+        if run_mode == "forecast":
+            return self.run_forecast(
+                data_dir=data_dir,
+                start_timestamp=str(task_spec["start_timestamp"]),
+                run_name=run_name,
+            )
+        if run_mode == "evaluation":
+            return self.run_fixed_evaluation(
+                data_dir=data_dir,
+                start_timestamp=str(task_spec["start_timestamp"]),
+                run_name=run_name,
+            )
+        raise ValueError(f"Unsupported precipitation nowcast run mode: {run_mode!r}.")
+
+    def run_forecast(
+        self,
+        *,
+        data_dir: Path,
+        start_timestamp: str,
+        run_name: str | None = None,
+    ) -> tuple[Path, dict[str, Any]]:
+        from model_runtime.nowcast_runtime import (
+            list_records,
+            load_frames_dbz,
+            predict_window,
+            read_spatial_extent,
+            select_fixed_sequence,
+            summarize_array,
+        )
+
+        records = list_records(Path(data_dir).resolve())
+        selected = select_fixed_sequence(
+            records,
+            start_timestamp=start_timestamp,
+            total_frames=self.settings.frames_in,
+            expected_step_seconds=self.settings.expected_step_seconds,
+        )
+        extents = [read_spatial_extent(record.path, self.settings.engine) for record in selected]
+        extent = extents[0]
+        if any(not np.allclose(item, extent, rtol=0, atol=1e-6) for item in extents[1:]):
+            raise ValueError("The 5 radar input frames do not share the same spatial extent.")
+
+        input_dbz, variable_counts = load_frames_dbz(self.settings, selected)
+        if len(variable_counts) != 1:
+            raise ValueError(f"Mixed radar variables are not allowed: {variable_counts}")
+        used_variable = next(iter(variable_counts))
+        if used_variable != self.settings.variable and self.settings.fallback_variable is None:
+            raise ValueError(
+                f"Required composite-reflectivity variable {self.settings.variable!r} was not used."
+            )
+
+        with self._inference_lock:
+            model = self._get_model()
+            started = time.perf_counter()
+            prediction_dbz = predict_window(
+                model=model,
+                input_dbz=input_dbz,
+                z_max=self.settings.z_max,
+                device=self._device,
+                precision=self.settings.precision,
+            )
+            inference_seconds = time.perf_counter() - started
+
+        valid_times = [
+            (
+                selected[-1].timestamp
+                + timedelta(seconds=self.settings.expected_step_seconds * (index + 1))
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            for index in range(self.settings.frames_out)
+        ]
+        metadata = {
+            "run_mode": "forecast",
+            "model_id": self.model_id,
+            "architecture": self.architecture,
+            "model_version": self.version,
+            "checkpoint": self.settings.checkpoint.name,
+            "checkpoint_sha256": self._get_checkpoint_sha256(),
+            "device": self.device,
+            "precision": self.settings.precision,
+            "inference_seconds": inference_seconds,
+            "input_files": [record.path.name for record in selected],
+            "input_times": [record.display_time for record in selected],
+            "forecast_start_time": selected[-1].display_time,
+            "frames_in": self.settings.frames_in,
+            "frames_out": self.settings.frames_out,
+            "expected_step_seconds": self.settings.expected_step_seconds,
+            "extent": extent,
+            "shape": [self.settings.img_size, self.settings.img_size],
+            "unit": "dBZ",
+            "z_range": [0.0, self.settings.z_max],
+            "input_variable": used_variable,
+            "variable_counts": variable_counts,
+            "preprocessing": {
+                "non_finite_fill": 0.0,
+                "non_finite_semantics": "no_echo_or_undetected",
+                "clip": [0.0, self.settings.z_max],
+                "resize": [self.settings.img_size, self.settings.img_size],
+                "resize_method": "area_or_linear",
+                "normalization": f"dbz / {self.settings.z_max:g}",
+            },
+            "display": {
+                "minimum_visible_dbz": self.settings.min_visible_dbz,
+                "weak_echo_policy": "values_below_threshold_are_transparent",
+            },
+            "statistics": {
+                "input": summarize_array(input_dbz),
+                "prediction": summarize_array(prediction_dbz),
+            },
+        }
+
+        from .result_writer import write_forecast_result
+
+        name = run_name or f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_forecast"
+        return write_forecast_result(
+            output_root=self.settings.output_root,
+            run_name=name,
+            metadata=metadata,
+            input_dbz=input_dbz,
+            prediction_dbz=prediction_dbz,
+            valid_times=valid_times,
+            min_visible_dbz=self.settings.min_visible_dbz,
         )
 
     def run_fixed_evaluation(
@@ -210,7 +328,7 @@ class NowcastService:
         input_records = selected[: self.settings.frames_in]
         target_records = selected[self.settings.frames_in :]
         metadata = {
-            "run_mode": "fixed_25_frame_evaluation",
+            "run_mode": "evaluation",
             "model_id": self.model_id,
             "architecture": self.architecture,
             "model_version": self.version,
