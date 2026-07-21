@@ -1,19 +1,22 @@
 {
   "id": "icing_prediction",
   "name": "覆冰预测",
-  "architecture": "ice_coating_physical_v1",
-  "version": "v1",
+  "architecture": "gfs_hybrid_dynamic_icing_v2",
+  "version": "v2",
   "input": {
-    "mode": "single_24_hour_netcdf",
-    "formats": [".nc"],
+    "mode": "gfs_auto_or_uploaded_forecast_file",
+    "formats": [".grib", ".grib2", ".grb", ".grb2", ".nc"],
     "file_count": 1,
-    "variables": ["t", "d2m", "u10", "clwc", "ciwc"],
-    "time_steps": 24,
+    "gfs_file_counts": [1, "continuous_sequence"],
+    "minimum_gfs_time_steps": 2,
+    "minimum_netcdf_time_steps": 2,
+    "automatic_time_steps": 24,
+    "variables": ["t2m", "d2m", "u10", "v10", "tp", "clwmr", "icmr"],
     "step_seconds": 3600
   },
   "output": {
-    "type": "geospatial_time_series_points",
-    "display_mode": "single_point_markers",
+    "type": "geospatial_time_series_raster",
+    "display_mode": "single_raster_layer",
     "unit": "mm"
   }
 }

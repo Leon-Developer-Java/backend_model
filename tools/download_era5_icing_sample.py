@@ -1,9 +1,8 @@
-"""Download one historical 24-hour ERA5 sample for the Jilin icing prototype.
+"""Download complete historical ERA5 fields for Jilin icing replay.
 
-The output is a single NetCDF with the variable names expected by the supplied
-IceCoatingModel: ``t``, ``d2m``, ``u10``, ``clwc`` and ``ciwc``.  ERA5 provides
-the first three fields on single levels, while ``clwc`` and ``ciwc`` are pressure
-level fields; this prototype uses 1000 hPa for the latter two.
+The output is a single NetCDF with ``t2m``, ``d2m``, ``u10``, ``v10`` and
+hourly-incremental ``tp`` from ERA5 single levels. ``clwc`` and ``ciwc`` come
+from one selected pressure level and are optional physical-growth inputs.
 
 This script downloads ERA5 *reanalysis* for replay and integration testing.  It
 does not download future forecast fields, so its result must not be presented as
@@ -14,13 +13,16 @@ Before running:
      %USERPROFILE%\\.cdsapirc with your personal access token.
   2. Install the project requirements.
 
-Example:
+Examples:
   python tools/download_era5_icing_sample.py --date 2025-01-01
+  python tools/download_era5_icing_sample.py --date 2025-03-01 --days 10
 """
 
 from __future__ import annotations
 
 import argparse
+import tempfile
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -42,6 +44,12 @@ def parse_args() -> argparse.Namespace:
         help="UTC date in YYYY-MM-DD format; defaults to a historical winter day.",
     )
     parser.add_argument(
+        "--days",
+        type=int,
+        default=1,
+        help="Number of consecutive UTC days to download; defaults to 1.",
+    )
+    parser.add_argument(
         "--pressure-level",
         default="1000",
         choices=["1000", "975", "950", "925", "900", "850"],
@@ -56,12 +64,15 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def request_common(target_date: date) -> dict[str, list[str] | list[float] | str]:
+def request_common(target_date: date, days: int) -> dict[str, list[str] | list[float] | str]:
+    requested_dates = [target_date + timedelta(days=offset) for offset in range(days)]
+    if any(item.year != target_date.year or item.month != target_date.month for item in requested_dates):
+        raise ValueError("The requested ERA5 range must stay within one calendar month.")
     return {
         "product_type": ["reanalysis"],
         "year": [f"{target_date:%Y}"],
         "month": [f"{target_date:%m}"],
-        "day": [f"{target_date:%d}"],
+        "day": [f"{item:%d}" for item in requested_dates],
         "time": HOURS,
         "area": JILIN_REQUEST_AREA,
         "data_format": "netcdf",
@@ -87,6 +98,65 @@ def normalized_field(dataset: xr.Dataset, source: str, target: str) -> xr.DataAr
     return field.transpose(*required_dims).rename(target)
 
 
+def read_downloaded_dataset(path: Path) -> xr.Dataset:
+    """Load CDS output whether it is a NetCDF file or a ZIP of NetCDF parts."""
+    if not zipfile.is_zipfile(path):
+        with xr.open_dataset(path) as dataset:
+            return dataset.load()
+
+    with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory() as temporary:
+        members = [entry for entry in archive.namelist() if entry.lower().endswith(".nc")]
+        if not members:
+            raise ValueError(f"CDS ZIP {path.name!r} does not contain a NetCDF file.")
+        datasets: list[xr.Dataset] = []
+        for member in members:
+            extracted = Path(archive.extract(member, path=temporary))
+            with xr.open_dataset(extracted) as dataset:
+                datasets.append(dataset.load())
+        return xr.merge(datasets, join="exact", compat="equals")
+
+
+def merge_era5_inputs(
+    single_path: Path,
+    pressure_path: Path,
+    output_path: Path,
+    *,
+    days: int,
+    pressure_level: str,
+) -> None:
+    """Merge downloaded ERA5 single-level and cloud-water inputs into one replay file."""
+    single = read_downloaded_dataset(single_path)
+    pressure = read_downloaded_dataset(pressure_path)
+    try:
+        merged = xr.merge(
+            [
+                normalized_field(single, "t2m", "t2m"),
+                normalized_field(single, "d2m", "d2m"),
+                normalized_field(single, "u10", "u10"),
+                normalized_field(single, "v10", "v10"),
+                normalized_field(single, "tp", "tp"),
+                normalized_field(pressure, "clwc", "clwc"),
+                normalized_field(pressure, "ciwc", "ciwc"),
+            ],
+            join="exact",
+            compat="equals",
+        ).sortby("time")
+        merged.attrs.update(
+            {
+                "title": "Complete ERA5 Jilin icing history replay input",
+                "source": "Copernicus Climate Data Store ERA5 reanalysis",
+                "time_coverage": f"{days * 24} consecutive hourly reanalysis fields",
+                "cloud_water_pressure_level_hpa": pressure_level,
+                "tp_semantics": "hourly_incremental",
+                "note": "Use the uploaded ERA5 path: tp is the precipitation increment for each hourly record.",
+            }
+        )
+        merged.to_netcdf(output_path)
+    finally:
+        single.close()
+        pressure.close()
+
+
 def main() -> None:
     args = parse_args()
     try:
@@ -94,18 +164,25 @@ def main() -> None:
     except ValueError as exc:
         raise SystemExit(f"--date must be YYYY-MM-DD: {args.date!r}") from exc
 
-    if target_date > date.today() - timedelta(days=7):
+    if args.days < 1:
+        raise SystemExit("--days must be at least 1.")
+    end_date = target_date + timedelta(days=args.days - 1)
+    if end_date > date.today() - timedelta(days=7):
         raise SystemExit("Choose a historical date: ERA5 reanalysis may not yet be available for recent days.")
+    try:
+        common = request_common(target_date, args.days)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"era5_icing_jilin_{target_date:%Y%m%d}_{args.pressure_level}hpa"
-    single_path = output_dir / f"{stem}_single_levels.nc"
+    date_label = f"{target_date:%Y%m%d}" if args.days == 1 else f"{target_date:%Y%m%d}-{end_date:%Y%m%d}"
+    stem = f"era5_icing_full_jilin_{date_label}_{args.pressure_level}hpa"
+    single_path = output_dir / f"{stem}_single_levels.zip"
     pressure_path = output_dir / f"{stem}_pressure_levels.nc"
     output_path = output_dir / f"{stem}.nc"
 
     client = cdsapi.Client()
-    common = request_common(target_date)
     client.retrieve(
         "reanalysis-era5-single-levels",
         {
@@ -114,6 +191,8 @@ def main() -> None:
                 "2m_temperature",
                 "2m_dewpoint_temperature",
                 "10m_u_component_of_wind",
+                "10m_v_component_of_wind",
+                "total_precipitation",
             ],
         },
         str(single_path),
@@ -128,28 +207,13 @@ def main() -> None:
         str(pressure_path),
     )
 
-    with xr.open_dataset(single_path) as single, xr.open_dataset(pressure_path) as pressure:
-        merged = xr.merge(
-            [
-                normalized_field(single, "t2m", "t"),
-                normalized_field(single, "d2m", "d2m"),
-                normalized_field(single, "u10", "u10"),
-                normalized_field(pressure, "clwc", "clwc"),
-                normalized_field(pressure, "ciwc", "ciwc"),
-            ],
-            join="exact",
-            compat="equals",
-        )
-        merged.attrs.update(
-            {
-                "title": "ERA5 Jilin icing prototype input",
-                "source": "Copernicus Climate Data Store ERA5 reanalysis",
-                "time_coverage": "24 consecutive hourly reanalysis fields",
-                "cloud_water_pressure_level_hpa": args.pressure_level,
-                "note": "t is sourced from ERA5 2m temperature and renamed for IceCoatingModel compatibility.",
-            }
-        )
-        merged.to_netcdf(output_path)
+    merge_era5_inputs(
+        single_path,
+        pressure_path,
+        output_path,
+        days=args.days,
+        pressure_level=args.pressure_level,
+    )
 
     print(f"Created {output_path}")
     print("Temporary source files were kept for traceability:")

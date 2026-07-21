@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,30 @@ class ModelTaskManager:
         temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(target)
 
+    def _update_stage(
+        self,
+        record: dict[str, Any],
+        stage: str,
+        *,
+        progress: int | None = None,
+        detail: str | None = None,
+        artifacts: list[str] | None = None,
+        retry_count: int | None = None,
+    ) -> None:
+        history = record.setdefault("stage_history", [])
+        if not history or history[-1].get("stage") != stage:
+            history.append({"stage": stage, "started_at": utc_now(), "detail": detail})
+        elif detail is not None:
+            history[-1]["detail"] = detail
+        if artifacts:
+            history[-1]["artifacts"] = list(dict.fromkeys(artifacts))
+        if retry_count is not None:
+            history[-1]["retry_count"] = max(0, int(retry_count))
+        record["stage"] = stage
+        if progress is not None:
+            record["progress"] = max(0, min(100, int(progress)))
+        self._save(record)
+
     def _load_existing_tasks(self) -> None:
         for path in self.data_root.glob("*/task.json"):
             try:
@@ -90,6 +115,10 @@ class ModelTaskManager:
             "input_files": input_files,
             "result_dir": None,
             "error": None,
+            "stage": "queued",
+            "stage_history": [{"stage": "queued", "started_at": utc_now(), "detail": "等待任务执行"}],
+            "failed_stage": None,
+            "artifacts": {},
             "cancel_requested": False,
         }
         self._tasks[run_id] = record
@@ -110,6 +139,19 @@ class ModelTaskManager:
             reverse=True,
         )
         return [self.public_record(record) for record in records[: max(1, min(limit, 200))]]
+
+    def has_gfs_cycle(self, model_id: str, cycle: str) -> bool:
+        """Avoid submitting the same scheduled GFS cycle after a process restart."""
+        for record in self._tasks.values():
+            spec = record.get("task_spec", {})
+            if (
+                record.get("model_id") == model_id
+                and spec.get("source") == "gfs"
+                and spec.get("gfs_cycle") == cycle
+                and record.get("status") in {"queued", "running", "cancelling", "succeeded"}
+            ):
+                return True
+        return False
 
     @property
     def queue_size(self) -> int:
@@ -139,6 +181,52 @@ class ModelTaskManager:
         return self.public_record(record)
 
     @staticmethod
+    def _record_time(record: dict[str, Any]) -> datetime | None:
+        value = record.get("finished_at") or record.get("submitted_at")
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError:
+            return None
+
+    def cleanup_model_artifacts(
+        self,
+        model_id: str,
+        *,
+        input_retention_days: int,
+        record_retention_days: int,
+    ) -> dict[str, int]:
+        """Retain icing inputs and task records for independently configured periods."""
+        now = datetime.now(timezone.utc)
+        input_cutoff = now - timedelta(days=input_retention_days)
+        record_cutoff = now - timedelta(days=record_retention_days)
+        removed_inputs = 0
+        removed_records = 0
+        for run_id, record in list(self._tasks.items()):
+            if record.get("model_id") != model_id or record.get("status") in {"queued", "running", "cancelling"}:
+                continue
+            completed_at = self._record_time(record)
+            if completed_at is None:
+                continue
+            task_dir = self._task_dir(run_id)
+            if completed_at <= input_cutoff:
+                input_dir = Path(record.get("input_dir", ""))
+                try:
+                    input_dir.resolve().relative_to(task_dir.resolve())
+                except ValueError:
+                    pass
+                else:
+                    if input_dir.is_dir():
+                        shutil.rmtree(input_dir, ignore_errors=True)
+                        removed_inputs += 1
+            if completed_at <= record_cutoff:
+                self._tasks.pop(run_id, None)
+                shutil.rmtree(task_dir, ignore_errors=True)
+                removed_records += 1
+        return {"inputs": removed_inputs, "records": removed_records}
+
+    @staticmethod
     def public_record(record: dict[str, Any]) -> dict[str, Any]:
         return {
             key: value
@@ -154,18 +242,37 @@ class ModelTaskManager:
                 if record is None or record["status"] == "cancelled":
                     continue
                 record["status"] = "running"
-                record["progress"] = 10
                 record["started_at"] = utc_now()
-                self._save(record)
+                self._update_stage(record, "running", progress=10, detail="模型任务已开始")
                 try:
                     service = self.services.get(record["model_id"])
                     if service is None:
                         raise ValueError(f"No service registered for model {record['model_id']!r}.")
+
+                    def report(
+                        stage: str,
+                        progress: int,
+                        detail: str | None = None,
+                        *,
+                        artifacts: list[str] | None = None,
+                        retry_count: int | None = None,
+                    ) -> None:
+                        if record["status"] == "running":
+                            self._update_stage(
+                                record,
+                                stage,
+                                progress=progress,
+                                detail=detail,
+                                artifacts=artifacts,
+                                retry_count=retry_count,
+                            )
+
                     run_dir, _result = await asyncio.to_thread(
                         service.run_task,
                         data_dir=Path(record["input_dir"]),
                         task_spec=dict(record["task_spec"]),
                         run_name=run_id,
+                        progress_callback=report,
                     )
                     if record.get("cancel_requested"):
                         record["status"] = "cancelled"
@@ -173,7 +280,24 @@ class ModelTaskManager:
                     else:
                         record["status"] = "succeeded"
                         record["result_dir"] = str(run_dir)
-                    record["progress"] = 100
+                        if record["model_id"] == "icing_prediction":
+                            record["artifacts"] = {
+                                "input": [
+                                    value
+                                    for value in (_result.get("raw_input_file"), _result.get("prepared_input_file"))
+                                    if value
+                                ],
+                                "output": [
+                                    value
+                                    for value in (_result.get("icing_forecast_url"),)
+                                    if value
+                                ],
+                                "raster_frame_count": len(_result.get("frames", [])),
+                            }
+                        self._update_stage(record, "completed", progress=100, detail="结果已生成")
+                    if record.get("cancel_requested"):
+                        record["progress"] = 100
+                        self._save(record)
                     record["finished_at"] = utc_now()
                 except Exception as exc:  # noqa: BLE001 - task failure is persisted for API clients.
                     record["status"] = "failed"
@@ -181,6 +305,10 @@ class ModelTaskManager:
                     record["finished_at"] = utc_now()
                     record["error_stage"] = "model_execution"
                     record["error"] = str(exc)
+                    record["failed_stage"] = record.get("stage")
+                    history = record.setdefault("stage_history", [])
+                    if history:
+                        history[-1]["error"] = str(exc)
                 self._save(record)
             finally:
                 self._queue.task_done()

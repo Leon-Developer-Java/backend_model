@@ -137,6 +137,7 @@ class NowcastService:
         data_dir: Path,
         task_spec: dict[str, Any],
         run_name: str,
+        progress_callback: Any | None = None,
     ) -> tuple[Path, dict[str, Any]]:
         run_mode = str(task_spec.get("run_mode", "forecast"))
         if run_mode == "forecast":

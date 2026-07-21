@@ -12,7 +12,7 @@
 - 单进程异步任务队列、状态持久化和取消请求；
 - 模型懒加载与单 GPU 串行推理；
 - MotiPre 默认 5 帧历史输入的业务预报，以及可选的 25 帧离线评估流程；
-- 覆冰预测单文件、24 个连续整点 NetCDF 流程，以及吉林省网格掩膜；
+- 覆冰预测的 GFS 自动下载、定时预生成，以及 GFS/完整 ERA5 NetCDF 上传入口；结果按吉林省网格生成连续覆冰场；
 - 真实值、预测值、指标、数组和地图图层输出；
 - 任务查询、结果查询和静态资源访问接口；
 - 不依赖生产权重的单元测试。
@@ -129,14 +129,26 @@ Copy-Item .env.example .env
 | `ICING_WIRE_DIAMETER_M` | 覆冰公式线径（米） | `0.026` |
 | `ICING_STEP_SECONDS` | 覆冰逐时积分步长（秒） | `3600` |
 | `ICING_THICK_FACTOR` | 覆冰厚度修正系数 | `1.0` |
+| `ICING_INITIAL_THICKNESS_MM` | 无历史状态时的冷启动冰厚 | `0` |
+| `ICING_STATE_DIR` | 自动预报二维冰厚状态目录 | `outputs/icing_state` |
+| `ICING_STATE_BACKFILL_HOURS` | 状态缺失时回算的历史 GFS 时长 | `72` |
+| `ICING_CLOUD_WATER_CORRECTION` | 云水物理分支校准系数 | `0.01` |
+| `ICING_MELT_*` | 正温、风和降雨消融系数 | 见 `.env.example` |
+| `GFS_FORECAST_HOURS` | 每次 GFS 预报时长 | `24` |
+| `GFS_SCHEDULE_ENABLED` | 是否启用自动 GFS 覆冰任务 | `true` |
+| `GFS_SCHEDULE_INTERVAL_HOURS` | 自动更新间隔（可选 6、12、24） | `6` |
+| `GFS_SCHEDULE_MINUTE_LOCAL` | 每个北京时间周期的触发分钟 | `30` |
+| `GFS_ICE_NORTH/WEST/SOUTH/EAST` | GFS 子区域范围 | 吉林省及周边缓冲区 |
 
 新增模型的环境变量应使用独立前缀，例如 `WIND_*`、`TYPHOON_*`，不要继续堆叠到 `NOWCAST_*` 下。
 
 ### 覆冰预测输入与结果
 
-选择 `icing_prediction` 时，上传一个覆盖吉林省的 NetCDF 文件。它必须包含连续 24 个逐小时时次，并含有 `t`、`d2m`、`u10`、`clwc`、`ciwc` 数据变量和 `time`、`lat`、`lon` 坐标；`clwc`、`ciwc` 按 1000 hPa 输入约定使用。服务按覆冰公式生成逐时新增量并从第 1 小时开始累计，只输出吉林省范围内 `ice_type != 0` 的点位。每个点位包含经纬度、累计厚度（mm）及覆冰类型，前端在单屏地图上以可悬停的闪烁红点显示。
+`icing_prediction` 默认通过 NOAA NOMADS 下载最新可用的 GFS 0.25° 区域预报，并计算未来 24 小时。默认在北京时间 `00:30、06:30、12:30、18:30` 自动建任务，每个 GFS 周期只创建一次；前端也可随时通过 `POST /api/model-runs/icing-gfs` 创建按需任务。下载的字段包括 2m 气温/露点、10m 风、累积降水，以及可用时的 850–1000 hPa 云水。
 
-开发回归样例可用 `tools/download_era5_icing_sample.py` 下载；它是历史 ERA5 数据，不是线上预报来源。线上文件应由调用方提供未来 24 小时气象场。
+厚度是逐时**净冰厚**：`上一时次厚度 + 本时次增长 − 本时次实际消融`，下限为 `0 mm`。自动任务会从新 GFS 周期的 f000 时刻读取同网格、同有效时刻的上一业务状态；首次部署或状态断档时会回算最近 `72` 小时的历史 GFS，回算无法完成才以 `0 mm` 冷启动，并在结果中标注。它不是“每小时新增量之和”。地图只显示仍有可见冰厚的点位；即使当前时次无新增覆冰、但尚未完全消融，也会继续显示。点位颜色按任务统一色标从低到高编码厚度，悬停可查看当前净冰厚、冰型、增长量和消融量。
+
+原有上传入口仍保留用于兼容和情景分析：NetCDF 必须包含至少 2 个连续逐小时时次及 `t`、`d2m`、`u10`、`clwc`、`ciwc`，并带 `time`、`lat`、`lon` 坐标，适合播放多日 ERA5 冻融回放。手动 GFS 可以上传一个合并文件，或至少两个连续时次；首个时次仅作气象边界，后续从 `0 mm` 开始演算，且不会读取或覆盖自动业务状态。
 
 吉林省边界文件来自 geoBoundaries `gbOpen` 中国 ADM1 数据（boundary ID `CHN-ADM1-43563684`，CC BY 4.0；下载日期 2026-07-13）。
 
@@ -166,6 +178,7 @@ GET  /api/health
 GET  /api/models
 GET  /api/models/{model_id}
 POST /api/model-runs
+POST /api/model-runs/icing-gfs
 GET  /api/model-runs
 GET  /api/model-runs/{run_id}
 GET  /api/model-runs/{run_id}/result

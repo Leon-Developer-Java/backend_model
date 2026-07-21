@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
+import re
 import shutil
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,6 +42,8 @@ task_manager = ModelTaskManager(
     },
     TASK_DATA_DIR,
 )
+logger = logging.getLogger(__name__)
+BEIJING_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {
@@ -86,21 +93,27 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "icing_prediction": {
         "id": "icing_prediction",
         "name": "覆冰预测",
-        "description": "面向输电线路等场景的覆冰风险预测任务。",
+        "description": "基于 GFS 预报的动态覆冰风险预测；自动任务生成未来24小时，手动上传支持 GFS 预报和 ERA5 历史回放。",
         "status": "available",
         "architecture": icing_service.architecture,
         "version": icing_service.version,
         "input": {
-            "mode": "single_24_hour_netcdf",
-            "formats": [".nc"],
+            "mode": "gfs_auto_or_uploaded_gfs_or_era5_file",
+            "formats": [".grib", ".grib2", ".grb", ".grb2", ".nc"],
             "file_count": 1,
-            "time_steps": 24,
+            "gfs_file_counts": [1, "continuous_sequence"],
+            "minimum_gfs_time_steps": 2,
+            "minimum_netcdf_time_steps": 2,
+            "automatic_time_steps": 24,
             "step_seconds": 3600,
-            "variables": ["t", "d2m", "u10", "clwc", "ciwc"],
+            "gfs_variables": ["t2m", "d2m", "u10", "v10", "tp", "clwmr", "icmr"],
+            "era5_variables": ["t2m", "d2m", "u10", "v10", "tp", "clwc", "ciwc"],
+            "era5_precipitation_semantics": "hourly_incremental",
+            "default_source": "NOAA NOMADS GFS 0.25 degree",
             "max_file_bytes": MAX_FILE_BYTES,
             "max_total_bytes": MAX_TOTAL_BYTES,
         },
-        "output": {"type": "geospatial_time_series_points", "display_mode": "single_point_markers", "unit": "mm", "task_api_implemented": True},
+        "output": {"type": "geospatial_time_series_raster", "display_mode": "single_raster_layer", "unit": "mm", "ice_thickness_semantics": "net_thickness_from_initial_state", "task_api_implemented": True},
         "run_modes": {
             "forecast": {
                 "label": "业务预报",
@@ -111,17 +124,85 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         },
         "parameters": [
             {"key": "time_steps", "label": "预报长度", "value": 24, "unit": "小时", "editable": False, "description": "固定24个逐小时时次"},
-            {"key": "output_unit", "label": "结果单位", "value": "mm", "unit": "", "editable": False, "description": "累计覆冰厚度"},
+            {"key": "output_unit", "label": "结果单位", "value": "mm", "unit": "", "editable": False, "description": "从初始状态演变的净冰厚"},
         ],
     },
 }
 
+async def submit_gfs_icing_task(*, trigger: str, cycle: str | None = None) -> dict[str, Any] | None:
+    resolved_cycle = icing_service.resolve_gfs_cycle(cycle)
+    if trigger == "scheduled" and task_manager.has_gfs_cycle(icing_service.model_id, resolved_cycle):
+        return None
+    run_id = f"run_{uuid.uuid4().hex}"
+    input_dir = TASK_DATA_DIR / run_id / "inputs"
+    input_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        return await task_manager.submit(
+            run_id=run_id,
+            model_id=icing_service.model_id,
+            input_dir=input_dir,
+            task_spec={"source": "gfs", "gfs_cycle": resolved_cycle, "trigger": trigger},
+            input_files=[],
+        )
+    except Exception:
+        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        raise
+
+
+def seconds_until_next_gfs_scheduled_run(now: datetime | None = None, *, settings: Any | None = None) -> float:
+    current = (now or datetime.now(BEIJING_TIMEZONE)).astimezone(BEIJING_TIMEZONE)
+    settings = settings or icing_service.settings.gfs
+    candidates = [
+        current.replace(hour=hour, minute=settings.scheduler_minute_local, second=0, microsecond=0)
+        for hour in settings.schedule_hours_local
+    ]
+    target = next((candidate for candidate in candidates if candidate >= current), None)
+    if target is None:
+        target = candidates[0] + timedelta(days=1)
+    return (target - current).total_seconds()
+
+
+def seconds_until_next_gfs_nightly_run(now: datetime | None = None) -> float:
+    """Compatibility alias for callers using the former once-per-day scheduler name."""
+    return seconds_until_next_gfs_scheduled_run(now)
+
+
+async def gfs_scheduler_loop() -> None:
+    while True:
+        await asyncio.sleep(seconds_until_next_gfs_scheduled_run())
+        try:
+            task_manager.cleanup_model_artifacts(
+                icing_service.model_id,
+                input_retention_days=icing_service.settings.gfs.input_retention_days,
+                record_retention_days=icing_service.settings.gfs.result_retention_days,
+            )
+            icing_service.cleanup_expired_results()
+            await submit_gfs_icing_task(trigger="scheduled")
+        except Exception:  # noqa: BLE001 - keep scheduled forecast generation alive after one failed cycle.
+            logger.exception("自动提交 GFS 覆冰任务失败")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await task_manager.start()
+    task_manager.cleanup_model_artifacts(
+        icing_service.model_id,
+        input_retention_days=icing_service.settings.gfs.input_retention_days,
+        record_retention_days=icing_service.settings.gfs.result_retention_days,
+    )
+    icing_service.cleanup_expired_results()
+    scheduler_task: asyncio.Task[None] | None = None
+    if icing_service.gfs_schedule_enabled:
+        scheduler_task = asyncio.create_task(gfs_scheduler_loop(), name="gfs-icing-scheduler")
     try:
         yield
     finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
         await task_manager.stop()
 
 
@@ -181,9 +262,21 @@ def model_descriptor(model_id: str) -> dict[str, Any]:
     return item
 
 
-async def save_uploaded_files(run_id: str, files: list[UploadFile], expected_count: int) -> tuple[Path, list[str]]:
-    if len(files) != expected_count:
-        raise HTTPException(status_code=400, detail=f"该模型要求{expected_count}个NetCDF文件，当前为{len(files)}个。")
+async def save_uploaded_files(
+    run_id: str,
+    files: list[UploadFile],
+    expected_count: int | tuple[int, ...] | None,
+    allowed_suffixes: tuple[str, ...],
+) -> tuple[Path, list[str]]:
+    accepted_counts = None if expected_count is None else ((expected_count,) if isinstance(expected_count, int) else expected_count)
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少上传一个输入文件。")
+    if accepted_counts is not None and len(files) not in accepted_counts:
+        if accepted_counts == (1, 24):
+            detail = "覆冰预测接受1个已合并的 GFS/NetCDF 文件，或连续的多个 GFS 文件。"
+        else:
+            detail = f"该模型要求{accepted_counts[0]}个输入文件，当前为{len(files)}个。"
+        raise HTTPException(status_code=400, detail=detail)
 
     input_dir = TASK_DATA_DIR / run_id / "inputs"
     input_dir.mkdir(parents=True, exist_ok=False)
@@ -193,8 +286,9 @@ async def save_uploaded_files(run_id: str, files: list[UploadFile], expected_cou
         for upload in files:
             original = upload.filename or ""
             safe_name = Path(original).name
-            if not safe_name or safe_name != original or Path(safe_name).suffix.lower() != ".nc":
-                raise HTTPException(status_code=400, detail=f"非法NetCDF文件名：{original!r}")
+            if not safe_name or safe_name != original or Path(safe_name).suffix.lower() not in allowed_suffixes:
+                readable_suffixes = "、".join(allowed_suffixes)
+                raise HTTPException(status_code=400, detail=f"不支持的输入文件：{original!r}；允许格式：{readable_suffixes}")
             if safe_name in names:
                 raise HTTPException(status_code=400, detail=f"文件名重复：{safe_name}")
 
@@ -215,6 +309,34 @@ async def save_uploaded_files(run_id: str, files: list[UploadFile], expected_cou
         shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
         raise
     return input_dir, names
+
+
+def forecast_hour_from_name(name: str) -> int | None:
+    match = re.search(r"(?<![A-Za-z0-9])f(\d{3})(?![A-Za-z0-9])", Path(name).stem, flags=re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def assemble_uploaded_gfs_files(input_dir: Path, names: list[str]) -> tuple[Path, list[str]]:
+    """Return one GFS input, concatenating any continuous sequence of GFS steps."""
+    paths = [input_dir / name for name in names]
+    if len(paths) == 1:
+        return paths[0], names
+    if any(path.suffix.lower() == ".nc" for path in paths):
+        raise ValueError("NetCDF 覆冰输入只能上传1个文件；多文件模式仅支持 GFS GRIB2。")
+
+    ordered = sorted(((forecast_hour_from_name(path.name), path) for path in paths), key=lambda item: item[0] or -1)
+    hours = [hour for hour, _ in ordered]
+    if any(hour is None for hour in hours) or any(hour < 0 for hour in hours):
+        raise ValueError("每个 GFS 文件名都必须包含 f000 形式的三位预报小时。")
+    if any(current != previous + 1 for previous, current in zip(hours, hours[1:])):
+        raise ValueError("多个 GFS 文件必须构成连续且不重复的预报小时序列，例如 f000–f024 或 f002–f026。")
+
+    combined = input_dir / f"gfs_uploaded_f{hours[0]:03d}_f{hours[-1]:03d}.grib2"
+    with combined.open("xb") as output:
+        for _, source in ordered:
+            with source.open("rb") as input_file:
+                shutil.copyfileobj(input_file, output, length=1024 * 1024)
+    return combined, [path.name for _, path in ordered]
 
 
 def result_payload(run_id: str) -> dict[str, Any]:
@@ -245,7 +367,7 @@ def result_payload(run_id: str) -> dict[str, Any]:
     relative_run_dir = run_dir.resolve().relative_to(OUTPUT_STATIC_DIR).as_posix()
     base_url = f"/outputs/{relative_run_dir}/"
     for frame in result.get("frames", []):
-        for key in ("truth_url", "prediction_url", "points_url"):
+        for key in ("truth_url", "prediction_url", "points_url", "raster_url", "grid_url"):
             if frame.get(key) and not str(frame[key]).startswith("/"):
                 frame[key] = base_url + frame[key]
     for key in (
@@ -255,6 +377,7 @@ def result_payload(run_id: str) -> dict[str, Any]:
         "truth_arrays_url",
         "prediction_arrays_url",
         "icing_arrays_url",
+        "icing_forecast_url",
     ):
         if result.get(key) and not str(result[key]).startswith("/"):
             result[key] = base_url + result[key]
@@ -275,6 +398,7 @@ def health() -> dict[str, Any]:
             "mode": "async_task_service",
             "model_device": nowcast_service.device,
             "nowcast": nowcast_service.availability(),
+            "gfs_icing_scheduler_enabled": icing_service.gfs_schedule_enabled,
             "queue_size": task_manager.queue_size,
         }
     )
@@ -306,8 +430,11 @@ async def create_model_run(
         raise HTTPException(status_code=400, detail=f"该模型不支持运行模式：{run_mode}")
 
     run_id = f"run_{uuid.uuid4().hex}"
-    expected_count = int(mode.get("file_count", model["input"].get("file_count", 1)))
-    input_dir, names = await save_uploaded_files(run_id, files, expected_count)
+    expected_count: int | tuple[int, ...] | None = (
+        None if model_id == "icing_prediction" else int(mode.get("file_count", model["input"].get("file_count", 1)))
+    )
+    allowed_suffixes = tuple(str(value).lower() for value in model["input"].get("formats", [".nc"]))
+    input_dir, names = await save_uploaded_files(run_id, files, expected_count, allowed_suffixes)
     try:
         if model_id == "precipitation_nowcasting":
             records = list_records(input_dir)
@@ -323,9 +450,19 @@ async def create_model_run(
             task_spec = {"start_timestamp": selected_start, "run_mode": run_mode}
             input_files = [record.path.name for record in selected]
         elif model_id == "icing_prediction":
-            icing_service.validate_input(input_dir / names[0])
-            task_spec = {"input_file": names[0], "run_mode": run_mode}
-            input_files = names
+            input_path, input_files = assemble_uploaded_gfs_files(input_dir, names)
+            if input_path.suffix.lower() == ".nc" and icing_service.is_full_era5_netcdf(input_path):
+                icing_service.validate_era5_input(input_path)
+                task_spec = {"input_file": input_path.name, "source": "uploaded_era5", "run_mode": run_mode}
+            elif input_path.suffix.lower() == ".nc" and icing_service.is_standard_gfs_netcdf(input_path):
+                icing_service.validate_gfs_input(input_path)
+                task_spec = {"input_file": input_path.name, "source": "uploaded_gfs", "run_mode": run_mode}
+            elif input_path.suffix.lower() == ".nc":
+                icing_service.validate_input(input_path)
+                task_spec = {"input_file": input_path.name, "source": "uploaded_netcdf", "run_mode": run_mode}
+            else:
+                icing_service.validate_gfs_input(input_path)
+                task_spec = {"input_file": input_path.name, "source": "uploaded_gfs", "run_mode": run_mode}
         else:
             raise ValueError(f"未配置模型任务校验：{model_id}")
     except Exception as exc:
@@ -340,6 +477,16 @@ async def create_model_run(
         input_files=input_files,
     )
     return ok(task, message="任务已进入模型队列。")
+
+
+@app.post("/api/model-runs/icing-gfs", status_code=202)
+async def create_gfs_icing_run(cycle: str | None = None) -> dict[str, Any]:
+    """Queue an on-demand GFS download and dynamic 24-hour icing forecast."""
+    try:
+        task = await submit_gfs_icing_task(trigger="manual", cycle=cycle)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ok(task, message="GFS 覆冰预报已进入下载和计算队列。")
 
 
 @app.get("/api/model-runs")
