@@ -152,6 +152,13 @@ def build_business_summaries(
             {
                 "headline": f"{intensity}，{coverage_text}，{intensity_text}",
                 "severity": severity,
+                "statistics": {
+                    "visible_threshold_dbz": round(float(min_visible_dbz), 3),
+                    "representative_dbz": round(representative, 3),
+                    "maximum_dbz": round(maximum, 3),
+                    "coverage_percent": round(coverage, 3),
+                    "strong_echo_percent": round(strong_coverage, 3),
+                },
                 "items": [
                     {
                         "key": "intensity",

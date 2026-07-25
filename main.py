@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
 import os
 import re
 import shutil
@@ -13,11 +14,15 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request as UrlRequest, urlopen
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from auth import install_auth
 from model_runtime.nowcast_runtime import list_records, select_fixed_sequence
@@ -31,6 +36,7 @@ TASK_DATA_DIR = Path(os.getenv("MODEL_TASK_DATA_DIR", BACKEND_DIR / "data" / "mo
 OUTPUT_STATIC_DIR = (BACKEND_DIR / "outputs").resolve()
 MAX_FILE_BYTES = int(os.getenv("MODEL_MAX_FILE_BYTES", 100 * 1024 * 1024))
 MAX_TOTAL_BYTES = int(os.getenv("MODEL_MAX_TOTAL_BYTES", 1024 * 1024 * 1024))
+UPLOAD_API_BASE = os.getenv("UPLOAD_API_BASE", "http://127.0.0.1:8003").rstrip("/")
 
 OUTPUT_STATIC_DIR.mkdir(parents=True, exist_ok=True)
 nowcast_service = NowcastService()
@@ -44,6 +50,10 @@ task_manager = ModelTaskManager(
 )
 logger = logging.getLogger(__name__)
 BEIJING_TIMEZONE = ZoneInfo("Asia/Shanghai")
+
+
+class CatalogNowcastRequest(BaseModel):
+    file_uuids: list[str] = Field(min_length=5, max_length=5)
 
 
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {
@@ -238,6 +248,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+mimetypes.add_type("image/webp", ".webp", strict=True)
 app.mount("/outputs", StaticFiles(directory=OUTPUT_STATIC_DIR), name="model-outputs")
 
 
@@ -305,6 +316,76 @@ async def save_uploaded_files(
                     output.write(chunk)
             names.append(safe_name)
             await upload.close()
+    except Exception:
+        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        raise
+    return input_dir, names
+
+
+def download_catalog_nowcast_inputs(
+    run_id: str,
+    file_uuids: list[str],
+    authorization: str,
+) -> tuple[Path, list[str]]:
+    if len(set(file_uuids)) != 5:
+        raise ValueError("短临预报必须选择5个不同的雷达数据文件。")
+    if not authorization.startswith("Bearer "):
+        raise ValueError("缺少用户认证信息。")
+
+    input_dir = TASK_DATA_DIR / run_id / "inputs"
+    input_dir.mkdir(parents=True, exist_ok=False)
+    names: list[str] = []
+    total_size = 0
+    try:
+        for file_uuid in file_uuids:
+            endpoint = (
+                f"{UPLOAD_API_BASE}/api/catalog/nowcast/resources/"
+                f"{quote(file_uuid, safe='')}/input"
+            )
+            request = UrlRequest(
+                endpoint,
+                headers={"Authorization": authorization},
+                method="GET",
+            )
+            try:
+                response_context = urlopen(request, timeout=300)
+            except HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    detail = json.loads(body).get("detail")
+                except json.JSONDecodeError:
+                    detail = body
+                if isinstance(detail, dict):
+                    detail = detail.get("message") or json.dumps(detail, ensure_ascii=False)
+                raise ValueError(str(detail or f"读取雷达数据失败（HTTP {exc.code}）。")) from exc
+            except URLError as exc:
+                raise ValueError("无法连接数据目录服务。") from exc
+
+            with response_context as response:
+                original = str(response.headers.get("X-Weather-File-Name") or "").strip()
+                safe_name = Path(original).name
+                if (
+                    not safe_name
+                    or safe_name != original
+                    or Path(safe_name).suffix.lower() != ".nc"
+                    or "CAP_FMT" not in safe_name.upper()
+                ):
+                    raise ValueError(f"数据库资源不是模型支持的 CAP_FMT NetCDF：{original!r}")
+                if safe_name in names:
+                    raise ValueError(f"短临输入文件名重复：{safe_name}")
+
+                file_size = 0
+                target = input_dir / safe_name
+                with target.open("xb") as output:
+                    while chunk := response.read(1024 * 1024):
+                        file_size += len(chunk)
+                        total_size += len(chunk)
+                        if file_size > MAX_FILE_BYTES:
+                            raise ValueError(f"雷达文件超过大小限制：{safe_name}")
+                        if total_size > MAX_TOTAL_BYTES:
+                            raise ValueError("短临输入文件总大小超过限制。")
+                        output.write(chunk)
+                names.append(safe_name)
     except Exception:
         shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
         raise
@@ -477,6 +558,59 @@ async def create_model_run(
         input_files=input_files,
     )
     return ok(task, message="任务已进入模型队列。")
+
+
+@app.post("/api/model-runs/nowcast/catalog", status_code=202)
+async def create_catalog_nowcast_run(
+    request: Request,
+    payload: CatalogNowcastRequest,
+) -> dict[str, Any]:
+    """Create a forecast from five parsed radar resources in the shared catalog."""
+    model = model_descriptor(nowcast_service.model_id)
+    if model["status"] != "available":
+        raise HTTPException(status_code=503, detail=model.get("detail") or "短临模型当前不可用。")
+
+    authorization = str(request.headers.get("authorization") or "")
+    run_id = f"run_{uuid.uuid4().hex}"
+    try:
+        input_dir, _ = await asyncio.to_thread(
+            download_catalog_nowcast_inputs,
+            run_id,
+            payload.file_uuids,
+            authorization,
+        )
+        records = list_records(input_dir)
+        if len(records) != 5:
+            raise ValueError(f"短临预报要求恰好5帧雷达数据，当前识别到{len(records)}帧。")
+        selected = select_fixed_sequence(
+            records,
+            start_timestamp=records[0].stamp,
+            total_frames=5,
+            expected_step_seconds=nowcast_service.settings.expected_step_seconds,
+        )
+        if len(selected) != 5:
+            raise ValueError("短临预报输入不是连续5帧。")
+    except Exception as exc:
+        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        task = await task_manager.submit(
+            run_id=run_id,
+            model_id=nowcast_service.model_id,
+            input_dir=input_dir,
+            task_spec={
+                "start_timestamp": selected[0].stamp,
+                "run_mode": "forecast",
+                "source": "catalog",
+                "file_uuids": payload.file_uuids,
+            },
+            input_files=[record.path.name for record in selected],
+        )
+    except Exception:
+        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        raise
+    return ok(task, message="数据库雷达数据已通过校验，短临预报任务已进入队列。")
 
 
 @app.post("/api/model-runs/icing-gfs", status_code=202)

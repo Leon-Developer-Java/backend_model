@@ -106,6 +106,8 @@ class RadarPreprocessingTests(unittest.TestCase):
         self.assertEqual(100.0, summaries[0]["items"][1]["numeric_value"])
         self.assertEqual("high", summaries[1]["severity"])
         self.assertIn("较强回波", summaries[1]["headline"])
+        self.assertEqual(45.0, summaries[1]["statistics"]["maximum_dbz"])
+        self.assertEqual(100.0, summaries[1]["statistics"]["coverage_percent"])
 
     def test_forecast_result_contains_no_truth_assets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -131,6 +133,7 @@ class RadarPreprocessingTests(unittest.TestCase):
             self.assertNotIn("truth_arrays_url", result)
             self.assertNotIn("truth_url", result["frames"][0])
             self.assertIn("summary", result["frames"][0])
+            self.assertIn("statistics", result["frames"][0]["summary"])
             self.assertEqual(3, len(result["chart_series"]))
             self.assertEqual("回波覆盖率", result["chart_series"][0]["label"])
             self.assertEqual("prediction", result["presentation"]["map_layers"][0]["key"])
