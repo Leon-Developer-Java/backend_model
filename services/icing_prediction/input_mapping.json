@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "profiles": {
+    "canonical": {
+      "description": "Fields after a source-specific reader has been normalized; WRF is intentionally not configured yet.",
+      "fields": {
+        "t2m": {"source_name": "t2m", "unit": "K"},
+        "d2m": {"source_name": "d2m", "unit": "K"},
+        "u10": {"source_name": "u10", "unit": "m s-1"},
+        "v10": {"source_name": "v10", "unit": "m s-1"},
+        "tp": {"source_name": "tp", "unit": "m", "precipitation_semantics": "accumulated"}
+      }
+    }
+  }
+}

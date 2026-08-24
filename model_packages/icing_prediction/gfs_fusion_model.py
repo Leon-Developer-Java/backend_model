@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Hybrid icing thickness model for GFS-like forecast grids.
+"""Unified semi-physical icing thickness model for GFS-like forecast grids.
 
-The model combines two ideas:
-- dynamic accumulation from the enhanced model:
+The model uses one dynamic accretion equation:
   thickness[t] = thickness[t-1] + growth - melt
-- physical accretion terms from the simple model when cloud liquid/ice water
-  variables are present. GFS often lacks those fields, so the model falls back
-  to empirical rime/glaze growth driven by temperature, humidity, wind, and
-  precipitation.
+Cloud liquid/ice water is used when available; otherwise surface weather
+diagnoses the effective liquid-water input to that same equation.
 
 Expected input is an xarray.Dataset with forecast time, latitude and longitude
 dimensions. Common GFS/cfgrib names are supported:
@@ -48,7 +45,7 @@ VERTICAL_DIM_ALIASES = ("isobaricInhPa", "isobaricInPa", "pressure", "level", "h
 class IcingConfig:
     wire_diameter_m: float = 0.026
     thick_factor: float = 1.0
-    cloud_water_correction_factor: float = 0.01
+    model_cloud_water_accretion_scale: float = 0.01
     max_thickness_mm: float = 100.0
     initial_thickness_mm: float = 0.0
     precip_threshold_mm_h: float = 0.01
@@ -58,6 +55,8 @@ class IcingConfig:
     cloud_pressure_min_hpa: float = 850.0
     cloud_pressure_max_hpa: float = 1000.0
     cloud_reduce_method: str = "max"  # max or mean over selected low-level cloud layers
+    diagnostic_cloud_lwc_kg_m3: float = 3.63e-5
+    diagnostic_precip_lwc_kg_m3: float = 1.452e-4
 
     # Positive-degree melt model.
     melt_temp_threshold_c: float = 0.0
@@ -99,32 +98,22 @@ def calculate_gfs_icing_thickness(
     ice_type = _classify_ice_type(temperature_c, relative_humidity, wind_speed, supercooled_rain, precip_rate, config)
     icing_condition = ice_type > 0
 
-    empirical_growth_rate = _empirical_growth_rate(
+    diagnostic_lwc = _diagnostic_liquid_water_content(
         temperature_c,
         relative_humidity,
-        wind_speed,
         precip_rate,
-        supercooled_rain,
-        ice_type,
         config,
     )
-
-    physical_growth_rate, lwc, physical_available = _physical_growth_rate(
+    model_lwc = _model_liquid_water_content(
         ds,
         temperature_c,
-        wind_speed,
-        ice_type,
         time_dim,
         lat_dim,
         lon_dim,
         config,
     )
-    if physical_available:
-        growth_rate = xr.where(physical_growth_rate > 0, physical_growth_rate, empirical_growth_rate)
-        growth_source = xr.where(physical_growth_rate > 0, 1, xr.where(empirical_growth_rate > 0, 2, 0))
-    else:
-        growth_rate = empirical_growth_rate
-        growth_source = xr.where(empirical_growth_rate > 0, 2, 0)
+    lwc, lwc_source = _effective_liquid_water_content(model_lwc, diagnostic_lwc)
+    growth_rate = _unified_growth_rate(temperature_c, wind_speed, ice_type, lwc, lwc_source, config)
 
     growth_rate = xr.where(icing_condition, growth_rate, 0).clip(0, config.max_growth_rate_mm_h)
     melt_rate = _melt_rate_mm_h(temperature_c, wind_speed, precip_rate, config)
@@ -174,38 +163,39 @@ def calculate_gfs_icing_thickness(
     _assign_grid(result, "growth_rate_mm_h", growth_rate, "Potential icing growth rate", "mm h-1")
     _assign_grid(result, "melt_rate_mm_h", melt_rate, "Potential melt rate", "mm h-1")
     _assign_grid(result, "ice_type", ice_type.astype(np.int8), "Ice type classification", "1")
-    _assign_grid(result, "growth_source", growth_source.astype(np.int8), "Growth source flag", "1")
+    _assign_grid(result, "liquid_water_source", lwc_source.astype(np.int8), "Effective liquid water source", "1")
     _assign_grid(result, "temperature_c", temperature_c, "2m air temperature", "degC")
     _assign_grid(result, "relative_humidity", relative_humidity, "Relative humidity", "%")
     _assign_grid(result, "wind_speed", wind_speed, "10m wind speed", "m s-1")
     _assign_grid(result, "precip_rate_mm_h", precip_rate, "Precipitation rate", "mm h-1")
     _assign_grid(result, "icing_condition", icing_condition.astype(np.int8), "Icing condition flag", "1")
-    if lwc is not None:
-        _assign_grid(result, "liquid_water_content", lwc, "Liquid water content used by physical growth", "kg m-3")
+    _assign_grid(result, "liquid_water_content", lwc, "Effective liquid water content used by the unified growth equation", "kg m-3")
 
     result["ice_type"].attrs.update({
         "flag_values": np.array([0, 1, 2, 3, 4], dtype=np.int8),
         "flag_meanings": "no_ice glaze mixed rime near_freezing_rime_or_wet_snow",
     })
-    result["growth_source"].attrs.update({
-        "flag_values": np.array([0, 1, 2], dtype=np.int8),
-        "flag_meanings": "none physical empirical",
+    result["liquid_water_source"].attrs.update({
+        "flag_values": np.array([1, 2], dtype=np.int8),
+        "flag_meanings": "model_cloud_water diagnosed_from_surface_weather",
     })
     result.attrs.update({
-        "model_version": "GFS Hybrid Icing Model v1.0",
+        "model_version": "GFS Unified Semi-Physical Icing Model v2.0",
         "input_source": "GFS-like forecast dataset",
         "ice_thickness_semantics": "net_thickness_from_initial_state",
-            "initial_thickness_mm": float(config.initial_thickness_mm),
-            "initial_thickness_mm_mean": float(initial_grid.mean()),
-            "initial_thickness_mm_max": float(initial_grid.max()),
+        "initial_thickness_mm": float(config.initial_thickness_mm),
+        "initial_thickness_mm_mean": float(initial_grid.mean()),
+        "initial_thickness_mm_max": float(initial_grid.max()),
         "precip_mode": config.precip_mode,
         "max_thickness_mm": float(np.nanmax(result_thickness)) if result_thickness.size else 0.0,
         "total_icing_grid_hours": float(_grid_hours(icing_condition, dt_hours)),
-        "physical_growth_available": int(physical_available),
+        "growth_equation": "rho_air*lwc*collision_efficiency*accretion_efficiency*wind_speed/rho_ice",
         "cloud_pressure_min_hpa": float(config.cloud_pressure_min_hpa),
         "cloud_pressure_max_hpa": float(config.cloud_pressure_max_hpa),
         "cloud_reduce_method": config.cloud_reduce_method,
-        "cloud_water_correction_factor": float(config.cloud_water_correction_factor),
+        "model_cloud_water_accretion_scale": float(config.model_cloud_water_accretion_scale),
+        "diagnostic_cloud_lwc_kg_m3": float(config.diagnostic_cloud_lwc_kg_m3),
+        "diagnostic_precip_lwc_kg_m3": float(config.diagnostic_precip_lwc_kg_m3),
         "melt_temp_threshold_c": float(config.melt_temp_threshold_c),
         "melt_temp_coeff_mm_h_c": float(config.melt_temp_coeff_mm_h_c),
         "melt_wind_coeff_per_ms": float(config.melt_wind_coeff_per_ms),
@@ -419,84 +409,99 @@ def _classify_ice_type(
     return ice_type
 
 
-def _empirical_growth_rate(
+def _diagnostic_liquid_water_content(
     temperature_c: xr.DataArray,
     rh: xr.DataArray,
-    wind_speed: xr.DataArray,
     precip_rate: xr.DataArray,
-    supercooled_rain: xr.DataArray,
-    ice_type: xr.DataArray,
     config: IcingConfig,
 ) -> xr.DataArray:
-    rime_temp_factor = (-temperature_c - 0.5).clip(0, 12) / 6.0
-    rime_humidity_factor = ((rh - 80) / 20).clip(0, 2)
-    rime_wind_factor = ((wind_speed - 2) / 5).clip(0, 3)
-    rime_growth = rime_temp_factor * rime_humidity_factor * rime_wind_factor * 0.4
-
-    precip_factor = (precip_rate * 10).clip(0, 1)
-    wind_factor = (wind_speed / 10).clip(0, 1)
-    glaze_growth = precip_factor * wind_factor * 1.0
-
-    mixed_growth = (precip_rate * 5).clip(0, 1) * wind_factor * 0.5 + rime_growth * 0.5
-    near_growth = ((rh - 90) / 10).clip(0, 1) * wind_factor * 0.15
-    wet_snow = (
-        (temperature_c > 0)
-        & (temperature_c < 2)
-        & (precip_rate > config.precip_threshold_mm_h)
+    """Diagnose liquid water only when model cloud water is unavailable."""
+    cloud_humidity_factor = ((rh - 85.0) / 15.0).clip(0, 1)
+    cloud_temperature_factor = ((temperature_c + 12.0) / 4.0).clip(0, 1)
+    cloud_lwc = (
+        config.diagnostic_cloud_lwc_kg_m3
+        * cloud_humidity_factor
+        * cloud_temperature_factor
+        * (temperature_c <= 0)
     )
-    wet_snow_growth = xr.where(wet_snow, 0.15 * wind_factor, 0)
+    precip_factor = (precip_rate / 0.1).clip(0, 1)
+    freezing_rain_temperature_factor = ((temperature_c + 2.0) / 2.0).clip(0, 1) * (temperature_c <= 0)
+    wet_snow_temperature_factor = ((2.0 - temperature_c) / 2.0).clip(0, 1) * (temperature_c > 0)
+    precip_lwc = (
+        config.diagnostic_precip_lwc_kg_m3
+        * precip_factor
+        * (freezing_rain_temperature_factor + wet_snow_temperature_factor)
+    )
+    return (cloud_lwc + precip_lwc).clip(0, None)
 
-    return (
-        xr.where(ice_type == 1, glaze_growth, 0)
-        + xr.where(ice_type == 2, mixed_growth, 0)
-        + xr.where(ice_type == 3, rime_growth, 0)
-        + xr.where(ice_type == 4, xr.where(wet_snow, wet_snow_growth, near_growth), 0)
-    ).clip(0, config.max_growth_rate_mm_h)
 
-
-def _physical_growth_rate(
+def _model_liquid_water_content(
     ds: xr.Dataset,
     temperature_c: xr.DataArray,
-    wind_speed: xr.DataArray,
-    ice_type: xr.DataArray,
     time_dim: str,
     lat_dim: str,
     lon_dim: str,
     config: IcingConfig,
-) -> tuple[xr.DataArray, xr.DataArray | None, bool]:
+) -> xr.DataArray | None:
     ql = _optional_var(ds, CLWC_ALIASES)
     if ql is None:
-        return xr.zeros_like(temperature_c, dtype="float32"), None, False
+        return None
 
-    qi = _optional_var(ds, CIWC_ALIASES)
-    ql_grid = _cloud_mixing_ratio_grid(ql, time_dim, lat_dim, lon_dim, config).fillna(0.0)
-    qi_grid = _cloud_mixing_ratio_grid(qi, time_dim, lat_dim, lon_dim, config).fillna(0.0) if qi is not None else xr.zeros_like(ql_grid)
+    ql_grid = _cloud_mixing_ratio_grid(ql, time_dim, lat_dim, lon_dim, config)
+    return _cloud_liquid_water_content(ql_grid, config)
 
-    lwc = _liquid_water_content(ql_grid, qi_grid, temperature_c, config)
+
+def _effective_liquid_water_content(
+    model_lwc: xr.DataArray | None,
+    diagnostic_lwc: xr.DataArray,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    if model_lwc is None:
+        return diagnostic_lwc, xr.full_like(diagnostic_lwc, 2, dtype=np.int8)
+    source = xr.where(np.isfinite(model_lwc), 1, 2)
+    return xr.where(np.isfinite(model_lwc), model_lwc, diagnostic_lwc), source
+
+
+def _unified_growth_rate(
+    temperature_c: xr.DataArray,
+    wind_speed: xr.DataArray,
+    ice_type: xr.DataArray,
+    lwc: xr.DataArray,
+    lwc_source: xr.DataArray,
+    config: IcingConfig,
+) -> xr.DataArray:
+    model_cloud_phase_factor = xr.where((temperature_c >= -8) & (temperature_c <= 0), 1.5, 1.0)
+    model_cloud_phase_factor = xr.where(temperature_c > 0, 1.2, model_cloud_phase_factor)
+    accreting_lwc = xr.where(
+        lwc_source == 1,
+        lwc * config.model_cloud_water_accretion_scale * model_cloud_phase_factor,
+        lwc,
+    )
     h_conv = _convective_heat_transfer(wind_speed, config)
     rho_ice = _ice_density(ice_type, temperature_c, wind_speed)
     alpha1 = _collision_efficiency(ice_type, wind_speed, config)
-    alpha2 = _freezing_efficiency(temperature_c, h_conv, lwc, alpha1, wind_speed, ice_type, config)
+    alpha2 = _freezing_efficiency(temperature_c, h_conv, accreting_lwc, alpha1, wind_speed, ice_type, config)
 
     denom = xr.where(rho_ice > 0, rho_ice, np.nan)
-    rate_m_h = config.rho_air_kg_m3 * lwc * alpha1 * alpha2 * wind_speed * 3600.0 * config.thick_factor / denom
+    rate_m_h = config.rho_air_kg_m3 * accreting_lwc * alpha1 * alpha2 * wind_speed * 3600.0 * config.thick_factor / denom
     rate_mm_h = (rate_m_h * 1000.0).fillna(0.0)
     rate_mm_h = xr.where(ice_type > 0, rate_mm_h, 0).clip(0, config.max_growth_rate_mm_h)
-    return rate_mm_h, lwc, True
+    return rate_mm_h
 
 
-def _liquid_water_content(
+def _cloud_liquid_water_content(
     ql: xr.DataArray,
-    qi: xr.DataArray,
-    temperature_c: xr.DataArray,
     config: IcingConfig,
 ) -> xr.DataArray:
-    cloud_water = (ql - qi).clip(0, None)
-    lwc_base = config.rho_air_kg_m3 * cloud_water * config.cloud_water_correction_factor
-    temp_factor = xr.ones_like(temperature_c)
-    temp_factor = xr.where((temperature_c >= -8) & (temperature_c <= 0), 1.5, temp_factor)
-    temp_factor = xr.where(temperature_c > 0, 1.2, temp_factor)
-    return (lwc_base * temp_factor).clip(0, None)
+    """Convert model cloud liquid water to the physical concentration kg m-3."""
+    units = str(ql.attrs.get("units", "")).lower().replace(" ", "")
+    if units in {"kgm-3", "kg/m3", "kgm**-3", "kgm^-3"}:
+        return ql.clip(0, None)
+    if units in {"gm-3", "g/m3", "gm**-3", "gm^-3"}:
+        return (ql / 1000.0).clip(0, None)
+    if units in {"gkg-1", "g/kg", "gkg**-1", "gkg^-1"}:
+        return (config.rho_air_kg_m3 * ql / 1000.0).clip(0, None)
+    # WRF QCLOUD and GFS CLWMR conventionally use kg kg-1.
+    return (config.rho_air_kg_m3 * ql).clip(0, None)
 
 
 def _cloud_mixing_ratio_grid(
@@ -620,6 +625,8 @@ def _freezing_efficiency(
     q_conv = h_conv * delta_t
     alpha2 = xr.where(q_freeze > 0, q_conv / q_freeze, 0).clip(0, 1)
     alpha2 = xr.where((ice_type == 1) | (ice_type == 2), alpha2 * 1.1, alpha2)
+    wet_snow = (ice_type == 4) & (temperature_c > 0) & (temperature_c < 2)
+    alpha2 = xr.where(wet_snow, 0.5 * ((2.0 - temperature_c) / 2.0).clip(0, 1), alpha2)
     return alpha2.clip(0, 1)
 
 

@@ -11,16 +11,17 @@ import xarray as xr
 from PIL import Image
 
 
-DEFAULT_MIN_DISPLAY_THICKNESS_MM = 0.005
+DEFAULT_MIN_DISPLAY_THICKNESS_MM = 0.1
 ICE_TYPE_NAMES = {0: "无新增覆冰", 1: "雨凇", 2: "混合凇", 3: "雾凇", 4: "近冰点雾凇/湿雪"}
 ICING_LEVELS = [
     {"value": 0, "name": "无覆冰", "range": "0 mm"},
     {"value": 1, "name": "轻度", "range": "(0, 5] mm"},
     {"value": 2, "name": "中度", "range": "(5, 10] mm"},
-    {"value": 3, "name": "重度", "range": "(10, 20] mm"},
-    {"value": 4, "name": "严重", "range": ">20 mm"},
+    {"value": 3, "name": "重度", "range": "(10, 15) mm"},
+    {"value": 4, "name": "严重", "range": "≥15 mm"},
 ]
-COLORBAR_TICKS = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0)
+ICING_LEVEL_POLICY_VERSION = "v2"
+COLORBAR_TICKS = (0.0, 3.0, 6.0, 9.0, 12.0, 15.0)
 COLORBAR_COLORS = ("#2563eb", "#06b6d4", "#22c55e", "#facc15", "#f97316", "#dc2626")
 
 
@@ -34,15 +35,17 @@ def _colorbar() -> dict[str, Any]:
         "min": COLORBAR_TICKS[0],
         "max": COLORBAR_TICKS[-1],
         "scale": "linear",
-        "scale_label": "固定范围 0–5 mm",
+        "scale_label": "固定范围 0–15+ mm",
+        "overflow_label": "15+",
     }
 
 
-def icing_level(thickness_mm: np.ndarray) -> np.ndarray:
+def icing_level(thickness_mm: np.ndarray, min_display_thickness_mm: float = 0.0) -> np.ndarray:
     """Map net ice thickness to the agreed operational icing levels."""
     values = np.nan_to_num(np.asarray(thickness_mm, dtype=np.float64), nan=0.0)
+    values = np.where(values > min_display_thickness_mm, values, 0.0)
     return np.select(
-        [values <= 0, values <= 5, values <= 10, values <= 20],
+        [values <= 0, values <= 5, values <= 10, values < 15],
         [0, 1, 2, 3],
         default=4,
     ).astype(np.uint8)
@@ -108,6 +111,7 @@ def _write_forecast_netcdf(
             "Conventions": "CF-1.8",
             "ice_thickness_semantics": "net_thickness_from_initial_state",
             "icing_level_definition": json.dumps(ICING_LEVELS, ensure_ascii=False),
+            "icing_level_policy_version": ICING_LEVEL_POLICY_VERSION,
             "source_metadata": json.dumps(metadata, ensure_ascii=False),
         },
     )
@@ -138,7 +142,7 @@ def write_icing_result(
     grid_dir.mkdir()
     growth = np.zeros_like(thickness_mm) if growth_mm is None else np.asarray(growth_mm, dtype=np.float64)
     melt = np.zeros_like(thickness_mm) if melt_mm is None else np.asarray(melt_mm, dtype=np.float64)
-    levels = icing_level(thickness_mm)
+    levels = icing_level(thickness_mm, min_display_thickness_mm)
     colorbar = _colorbar()
     frames: list[dict[str, Any]] = []
 
@@ -177,9 +181,9 @@ def write_icing_result(
                 "grid_url": f"grid/{grid_name}",
                 "active_grid_cells": int(active.sum()),
                 "melting_grid_cells": int(melting.sum()),
-                "total_melt_mm": round(float(melt[index][province_mask].sum()), 4),
+                "total_melt_mm": round(float(np.nansum(melt[index][province_mask])), 4),
                 "grid_point_count": len(grid_points),
-                "max_net_ice_thickness_mm": round(float(np.max(np.where(province_mask, thickness_mm[index], 0.0))), 4),
+                "max_net_ice_thickness_mm": round(float(np.nanmax(np.where(active, thickness_mm[index], np.nan))), 4) if active.any() else 0.0,
                 "level_counts": counts,
             }
         )
@@ -206,6 +210,8 @@ def write_icing_result(
         "icing_forecast_url": forecast_name,
         "colorbar": colorbar,
         "icing_levels": ICING_LEVELS,
+        "icing_level_policy_version": ICING_LEVEL_POLICY_VERSION,
+        "min_display_thickness_mm": min_display_thickness_mm,
         "raster": {"format": "webp", "transparent": True, "north_up": True},
     }
     (run_dir / "meta.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -1,8 +1,10 @@
 {
   "id": "icing_prediction",
   "name": "覆冰预测",
-  "architecture": "gfs_hybrid_dynamic_icing_v2",
-  "version": "v2",
+  "architecture": "gfs_unified_semi_physical_icing_v3",
+  "version": "v3",
+  "input_contract_version": "v1",
+  "icing_level_policy_version": "v2",
   "input": {
     "mode": "gfs_auto_or_uploaded_forecast_file",
     "formats": [".grib", ".grib2", ".grb", ".grb2", ".nc"],
@@ -17,6 +19,7 @@
   "output": {
     "type": "geospatial_time_series_raster",
     "display_mode": "single_raster_layer",
-    "unit": "mm"
+    "unit": "mm",
+    "quality_fields": ["time_continuity", "variable_consistency", "valid_grid_percent", "masked_grid_cells"]
   }
 }

@@ -16,6 +16,7 @@ import xarray as xr
 from model_packages.icing_prediction import IcingConfig, calculate_gfs_icing_thickness, open_dataset
 
 from .gfs_source import GfsDownloadSettings, download_gfs_forecast, normalize_cycle
+from .input_contract import apply_input_contract
 from .result_writer import write_icing_result
 from .state_store import IcingStateStore
 
@@ -44,7 +45,7 @@ class IcingSettings:
     melt_temp_coeff_mm_h_c: float = 0.08
     melt_wind_coeff_per_ms: float = 0.05
     melt_rain_coeff_mm_per_mm_c: float = 0.15
-    cloud_water_correction_factor: float = 0.01
+    model_cloud_water_accretion_scale: float = 0.01
     gfs: GfsDownloadSettings = field(default_factory=GfsDownloadSettings.from_env)
     state_root: Path | None = None
 
@@ -65,7 +66,10 @@ class IcingSettings:
             melt_temp_coeff_mm_h_c=float(os.getenv("ICING_MELT_TEMP_COEFF_MM_H_C", "0.08")),
             melt_wind_coeff_per_ms=float(os.getenv("ICING_MELT_WIND_COEFF_PER_MS", "0.05")),
             melt_rain_coeff_mm_per_mm_c=float(os.getenv("ICING_MELT_RAIN_COEFF_MM_PER_MM_C", "0.15")),
-            cloud_water_correction_factor=float(os.getenv("ICING_CLOUD_WATER_CORRECTION", "0.01")),
+            model_cloud_water_accretion_scale=float(os.getenv(
+                "ICING_MODEL_CLOUD_WATER_ACCRETION_SCALE",
+                os.getenv("ICING_CLOUD_WATER_CORRECTION", "0.01"),
+            )),
             gfs=GfsDownloadSettings.from_env(),
             state_root=Path(os.getenv("ICING_STATE_DIR", output_root.parent / "icing_state")).resolve(),
         )
@@ -79,8 +83,8 @@ class IcingSettings:
             raise ValueError("ICING initial/max thickness parameters are invalid.")
         if min(self.melt_temp_coeff_mm_h_c, self.melt_wind_coeff_per_ms, self.melt_rain_coeff_mm_per_mm_c) < 0:
             raise ValueError("ICING melt parameters cannot be negative.")
-        if self.cloud_water_correction_factor <= 0:
-            raise ValueError("ICING_CLOUD_WATER_CORRECTION must be positive.")
+        if self.model_cloud_water_accretion_scale <= 0:
+            raise ValueError("ICING_MODEL_CLOUD_WATER_ACCRETION_SCALE must be positive.")
         if self.state_root is not None and self.state_root.exists() and not self.state_root.is_dir():
             raise ValueError("ICING_STATE_DIR 必须是目录路径。")
         self.gfs.validate()
@@ -89,7 +93,7 @@ class IcingSettings:
         return IcingConfig(
             wire_diameter_m=self.wire_d,
             thick_factor=self.thick_factor,
-            cloud_water_correction_factor=self.cloud_water_correction_factor,
+            model_cloud_water_accretion_scale=self.model_cloud_water_accretion_scale,
             initial_thickness_mm=self.initial_thickness_mm,
             max_thickness_mm=self.max_thickness_mm,
             melt_temp_threshold_c=self.melt_temp_threshold_c,
@@ -132,8 +136,8 @@ def province_mask(latitudes: np.ndarray, longitudes: np.ndarray, boundary_file: 
 
 class IcingPredictionService:
     model_id = "icing_prediction"
-    architecture = "gfs_hybrid_dynamic_icing_v2"
-    version = "v2"
+    architecture = "gfs_unified_semi_physical_icing_v3"
+    version = "v3"
 
     def __init__(self, settings: IcingSettings | None = None) -> None:
         self.settings = settings or IcingSettings.from_env()
@@ -316,12 +320,12 @@ class IcingPredictionService:
         if longitude.min() > self.settings.gfs.west or longitude.max() < self.settings.gfs.east:
             raise ValueError("GFS 经度范围未完整覆盖覆冰预测区域。")
 
+        prepared, input_quality = apply_input_contract(prepared)
         ranges = {"t2m": (180.0, 330.0), "d2m": (180.0, 330.0), "u10": (-100.0, 100.0), "v10": (-100.0, 100.0), "tp": (0.0, None)}
         for name, (minimum, maximum) in ranges.items():
             values = np.asarray(prepared[name].values, dtype=np.float64)
-            if not np.isfinite(values).all():
-                raise ValueError(f"GFS 变量 {name} 存在缺失值。")
-            if values.min() < minimum or (maximum is not None and values.max() > maximum):
+            finite = values[np.isfinite(values)]
+            if finite.size and (finite.min() < minimum or (maximum is not None and finite.max() > maximum)):
                 raise ValueError(f"GFS 变量 {name} 超出允许范围。")
         precipitation = np.asarray(prepared["tp"].values, dtype=np.float64)
         precipitation_delta = np.diff(precipitation, axis=0)
@@ -350,6 +354,7 @@ class IcingPredictionService:
             "original_units": json.dumps(original_units, ensure_ascii=False),
             "missing_optional_variables": json.dumps([name for name in GFS_OPTIONAL_VARIABLES if name not in prepared], ensure_ascii=False),
             "tp_accumulation_reset_cells": int(accumulation_resets.sum()),
+            "icing_input_contract_version": input_quality["input_contract_version"],
         }
         return prepared, {
             "input_variable_units": {name: str(prepared[name].attrs.get("units", "")) for name in selected_names},
@@ -357,6 +362,7 @@ class IcingPredictionService:
             "tp_accumulation_reset_cells": int(accumulation_resets.sum()),
             "shape": [int(latitude.size), int(longitude.size)],
             "input_time_steps": int(valid_times.size),
+            "input_quality": input_quality,
         }
 
     def _prepare_gfs_file(
@@ -456,15 +462,15 @@ class IcingPredictionService:
         if longitude.min() > self.settings.gfs.west or longitude.max() < self.settings.gfs.east:
             raise ValueError("ERA5 经度范围未完整覆盖覆冰预测区域。")
 
+        prepared, input_quality = apply_input_contract(prepared)
         ranges = {"t2m": (180.0, 330.0), "d2m": (180.0, 330.0), "u10": (-100.0, 100.0), "v10": (-100.0, 100.0), "tp": (0.0, None)}
         for name, (minimum, maximum) in ranges.items():
             field = prepared[name]
             if set(field.dims) != {"valid_time", "latitude", "longitude"}:
                 raise ValueError(f"ERA5 变量 {name} 的维度必须为 time、latitude、longitude，当前为 {field.dims}。")
             values = np.asarray(field.values, dtype=np.float64)
-            if not np.isfinite(values).all():
-                raise ValueError(f"ERA5 变量 {name} 存在缺失值。")
-            if values.min() < minimum or (maximum is not None and values.max() > maximum):
+            finite = values[np.isfinite(values)]
+            if finite.size and (finite.min() < minimum or (maximum is not None and finite.max() > maximum)):
                 raise ValueError(f"ERA5 变量 {name} 超出允许范围。")
         for name in ERA5_OPTIONAL_VARIABLES:
             if name not in prepared:
@@ -485,6 +491,7 @@ class IcingPredictionService:
             "original_units": json.dumps(original_units, ensure_ascii=False),
             "missing_optional_variables": json.dumps(missing_optional, ensure_ascii=False),
             "precipitation_semantics": "hourly_incremental",
+            "icing_input_contract_version": input_quality["input_contract_version"],
         }
         return prepared, {
             "input_variable_units": {name: str(prepared[name].attrs.get("units", "")) for name in selected_names},
@@ -492,6 +499,7 @@ class IcingPredictionService:
             "shape": [int(latitude.size), int(longitude.size)],
             "input_time_steps": int(valid_times.size),
             "precipitation_semantics": "hourly_incremental",
+            "input_quality": input_quality,
         }
 
     def _prepare_era5_file(self, input_path: Path, prepared_path: Path) -> dict[str, Any]:
@@ -577,7 +585,10 @@ class IcingPredictionService:
             (forecast_input["tp"] - boundary_precipitation).clip(min=0.0),
             "m",
         )
-        forecast = calculate_gfs_icing_thickness(forecast_input, self.settings.fusion_config()).load()
+        forecast = self._mask_forecast_for_input(
+            calculate_gfs_icing_thickness(forecast_input, self.settings.fusion_config()).load(),
+            forecast_input,
+        )
 
         metadata: dict[str, Any] = {
             "initial_condition": "first_uploaded_gfs_time_as_meteorological_boundary",
@@ -592,6 +603,16 @@ class IcingPredictionService:
             metadata["initial_forecast_hour"] = int(step_hours[0])
             metadata["playback_forecast_hour_range"] = [int(step_hours[1]), int(step_hours[-1])]
         return forecast, metadata
+
+    @staticmethod
+    def _mask_forecast_for_input(forecast: xr.Dataset, source: xr.Dataset) -> xr.Dataset:
+        """Keep unrepairable input cells out of numerical and map products."""
+
+        if "icing_input_valid_mask" not in source:
+            return forecast
+        valid = source["icing_input_valid_mask"].astype(bool)
+        fields = ("icing_thickness", "icing_growth_mm", "icing_melt_mm")
+        return forecast.assign({name: forecast[name].where(valid) for name in fields if name in forecast})
 
     @staticmethod
     def _legacy_dataset(dataset: xr.Dataset) -> xr.Dataset:
@@ -624,9 +645,11 @@ class IcingPredictionService:
         ice_type = np.asarray(forecast["ice_type"].values, dtype=np.int8)
         grid_mask = province_mask(latitudes, longitudes, self.settings.boundary_file)
         valid = np.isfinite(thickness)
-        thickness = np.where(valid & grid_mask[None, :, :], thickness, 0.0)
-        growth = np.where(np.isfinite(growth) & grid_mask[None, :, :], growth, 0.0)
-        melt = np.where(np.isfinite(melt) & grid_mask[None, :, :], melt, 0.0)
+        displayable = valid & grid_mask[None, :, :]
+        missing_in_province = (~valid) & grid_mask[None, :, :]
+        thickness = np.where(displayable, thickness, np.nan)
+        growth = np.where(np.isfinite(growth) & displayable, growth, np.nan)
+        melt = np.where(np.isfinite(melt) & displayable, melt, np.nan)
         ice_type = np.where(valid & grid_mask[None, :, :], ice_type, 0).astype(np.int8)
         times = [np.datetime_as_string(value, unit="s") for value in forecast["valid_time"].values]
 
@@ -659,15 +682,17 @@ class IcingPredictionService:
                 "file_count": len(input_files),
                 "time_continuity": "passed",
                 "variable_consistency": "passed",
-                "valid_grid_percent": round(float(valid.mean() * 100.0), 3),
-                "warnings": [],
+                "valid_grid_percent": round(float(valid[:, grid_mask].mean() * 100.0), 3),
+                "masked_grid_cells": int(missing_in_province.sum()),
+                "input_contract": source_metadata.get("input_quality", {}),
+                "warnings": ["局部缺失网格已掩膜，不参与地图展示。"] if missing_in_province.any() else [],
             },
             "ice_thickness_semantics": "net_thickness_from_initial_state",
             "initial_thickness_mm": self.settings.initial_thickness_mm,
             "formula": {
-                "source": "GFS hybrid physical/empirical dynamic icing model",
+                "source": "GFS unified semi-physical dynamic icing model",
                 "wire_d_m": self.settings.wire_d,
-                "cloud_water_correction_factor": self.settings.cloud_water_correction_factor,
+                "model_cloud_water_accretion_scale": self.settings.model_cloud_water_accretion_scale,
                 "melt": {
                     "temperature_threshold_c": self.settings.melt_temp_threshold_c,
                     "temperature_coeff_mm_h_c": self.settings.melt_temp_coeff_mm_h_c,
@@ -677,9 +702,9 @@ class IcingPredictionService:
             },
             "statistics": {
                 "province_grid_points": int(grid_mask.sum()),
-                "max_net_ice_thickness_mm": round(float(thickness.max()), 4),
-                "total_growth_mm": round(float(growth.sum()), 4),
-                "total_melt_mm": round(float(melt.sum()), 4),
+                "max_net_ice_thickness_mm": round(float(np.nanmax(thickness)), 4) if np.isfinite(thickness).any() else 0.0,
+                "total_growth_mm": round(float(np.nansum(growth)), 4),
+                "total_melt_mm": round(float(np.nansum(melt)), 4),
             },
             "min_display_thickness_mm": self.settings.min_display_thickness_mm,
             **source_metadata,
@@ -785,11 +810,11 @@ class IcingPredictionService:
                     first_forecast_hour=1,
                 )
                 with xr.open_dataset(prepared_path) as historical_input:
-                    segment = calculate_gfs_icing_thickness(
+                    segment = self._mask_forecast_for_input(calculate_gfs_icing_thickness(
                         historical_input,
                         self.settings.fusion_config(),
                         initial_thickness_mm=state,
-                    ).load()
+                    ).load(), historical_input)
                 state = np.asarray(segment["icing_thickness"].isel(valid_time=-1).values, dtype=np.float32)
         except Exception as exc:  # noqa: BLE001 - a missing history should fall back to a labelled cold start.
             return None, {
@@ -909,11 +934,11 @@ class IcingPredictionService:
                 progress_callback=progress_callback,
             )
             self._report(progress_callback, "predict", 72, "正在生成逐小时覆冰预测场", artifacts=[prepared_path.name])
-            forecast = calculate_gfs_icing_thickness(
+            forecast = self._mask_forecast_for_input(calculate_gfs_icing_thickness(
                 dataset,
                 self.settings.fusion_config(),
                 initial_thickness_mm=initial_state,
-            ).load()
+            ).load(), dataset)
         self.state_store.save(
             forecast,
             source_cycle_utc=cycle,
@@ -994,10 +1019,10 @@ class IcingPredictionService:
         prepared_metadata = self._prepare_era5_file(input_path, prepared_path)
         self._report(progress_callback, "predict", 72, "以 0 mm 冰厚冷启动，正在回放 ERA5 覆冰过程", artifacts=[prepared_path.name])
         with xr.open_dataset(prepared_path) as dataset:
-            forecast = calculate_gfs_icing_thickness(
+            forecast = self._mask_forecast_for_input(calculate_gfs_icing_thickness(
                 dataset,
                 replace(self.settings.fusion_config(), precip_mode="incremental"),
-            ).load()
+            ).load(), dataset)
         self._report(progress_callback, "render", 88, "正在生成 NetCDF 与透明 WebP 栅格", artifacts=["icing_forecast.nc", "raster/"])
         return self._write_forecast_result(
             forecast,
