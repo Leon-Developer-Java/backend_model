@@ -22,3 +22,4 @@ outputs/
 # store, a release asset, or Git LFS when the team explicitly chooses LFS.
 model_packages/**/checkpoints/*
 !model_packages/**/checkpoints/.gitkeep
+.idea/
