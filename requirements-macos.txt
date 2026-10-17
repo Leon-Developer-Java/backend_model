@@ -1,0 +1,29 @@
+# macOS ARM64 wheels; the CUDA requirements remain unchanged.
+# https://pytorch.org/get-started/previous-versions/#v231
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+python-dotenv>=1.0.1,<2
+cdsapi>=0.7.7
+numpy==1.26.4
+einops==0.8.0
+h5py==3.13.0
+matplotlib==3.10.1
+opencv-python==4.11.0.86
+pillow==11.1.0
+scipy==1.14.1
+xarray==2025.4.0
+zarr==2.18.3
+gcsfs==2026.7.0
+netCDF4==1.7.4
+cfgrib==0.9.15.1
+eccodes==2.47.0
+tqdm==4.67.1
+PyYAML==6.0.2
+accelerate==1.5.2
+ema_pytorch==0.7.7
+diffusers==0.33.1
+pandas==2.2.3
+seaborn==0.13.2
+torch==2.3.1
+torchvision==0.18.1

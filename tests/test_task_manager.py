@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+import json
+import tempfile
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,12 +16,12 @@ class FakeService:
     def __init__(self, output_root: Path) -> None:
         self.output_root = output_root
 
-    def run_task(self, *, data_dir: Path, task_spec: dict, run_name: str):
+    def run_task(self, *, data_dir: Path, task_spec: dict, run_name: str, progress_callback=None):
         return self.output_root, {"status": "succeeded"}
 
 
 class FailingService:
-    def run_task(self, *, data_dir: Path, task_spec: dict, run_name: str):
+    def run_task(self, *, data_dir: Path, task_spec: dict, run_name: str, progress_callback=None):
         raise RuntimeError("inference failed")
 
 
@@ -78,6 +80,17 @@ class ModelTaskManagerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await manager.stop()
 
+
+
+
+class ActivityCountTests(unittest.TestCase):
+    def test_pending_and_running_activity_is_visible_without_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager=ModelTaskManager({},Path(directory))
+            manager._tasks={str(i):{'status':state} for i,state in enumerate(['queued','running','cancelling','succeeded','failed','cancelled'])}
+            before=json.dumps(manager._tasks,sort_keys=True)
+            self.assertEqual(manager.active_task_count,3)
+            self.assertEqual(json.dumps(manager._tasks,sort_keys=True),before)
 
 if __name__ == "__main__":
     unittest.main()

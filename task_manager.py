@@ -26,6 +26,11 @@ class ModelTaskManager:
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
 
+    @property
+    def active_task_count(self) -> int:
+        return sum(record.get("status") in {"queued", "running", "cancelling"}
+                   for record in self._tasks.values())
+
     async def start(self) -> None:
         self._load_existing_tasks()
         if self._worker is None or self._worker.done():

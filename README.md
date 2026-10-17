@@ -1,3 +1,5 @@
+> 2026-10-16 恢复完成：仓库从退役前归档恢复，macOS使用独立 .venv 和 requirements-macos.txt；由根 start/stop 管理，--only-model只补启动8006。有活动或排队模型任务拒绝停止；模型权重缺失不等于推理就绪。 实际加载及验证见工作区 `docs/MODEL_RESTORATION_20261016.md`。
+
 # 专用模型后端
 
 `backend_model` 是 weatherProject 中承载气象专用模型推理的独立 FastAPI 服务，默认端口为 `8006`。它负责模型目录、输入校验、模型加载、异步任务、结果持久化和前端可访问的输出资源。
@@ -101,6 +103,22 @@ python -m pip install -r requirements-dev.txt
 ```
 
 `requirements.txt` 已包含核心、覆冰、雷达和 CUDA 11.8 版 PyTorch 的完整依赖。当前先保持单环境方案，后续模型增多或出现版本冲突时再拆分。
+
+### macOS 本地工作区环境
+
+根启动脚本使用独立 Python 3.11 环境，避免污染 WRF 和公共 Conda 环境：
+
+```bash
+cd backend_model
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements-macos.txt
+cd ..
+./start.sh --only-model
+```
+
+`requirements-macos.txt` 保留原依赖版本，使用 macOS 可安装的 PyTorch 包；CUDA 环境继续使用原 `requirements.txt`。版本来源见 [PyTorch 官方安装说明](https://pytorch.org/get-started/previous-versions/)。默认整组 `start.sh` / `stop.sh` 已包含 8006；启动只检查环境，不自动安装依赖。停止会检查实际排队和运行任务，未知状态拒绝停止，并保留日志。
+
+API 在线不代表所有模型权重已配置。健康接口的 `nowcast.status=missing_assets` 仍明确报告缺失权重；不要把 AgentScope 依赖健康恢复当作推理验收。此次实际验收见 [启动修复记录](docs/MODEL_SERVICE_STARTUP_ACCEPTANCE.md)。
 
 ### 2. 配置
 

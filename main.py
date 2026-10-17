@@ -481,6 +481,8 @@ def health() -> dict[str, Any]:
             "nowcast": nowcast_service.availability(),
             "gfs_icing_scheduler_enabled": icing_service.gfs_schedule_enabled,
             "queue_size": task_manager.queue_size,
+            "activity_schema": "model-local-activity-1",
+            "active_task_count": task_manager.active_task_count,
         }
     )
 
