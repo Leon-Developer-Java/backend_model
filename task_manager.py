@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from cleanup_plan import CleanupApprovalRequired
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -202,34 +202,8 @@ class ModelTaskManager:
         input_retention_days: int,
         record_retention_days: int,
     ) -> dict[str, int]:
-        """Retain icing inputs and task records for independently configured periods."""
-        now = datetime.now(timezone.utc)
-        input_cutoff = now - timedelta(days=input_retention_days)
-        record_cutoff = now - timedelta(days=record_retention_days)
-        removed_inputs = 0
-        removed_records = 0
-        for run_id, record in list(self._tasks.items()):
-            if record.get("model_id") != model_id or record.get("status") in {"queued", "running", "cancelling"}:
-                continue
-            completed_at = self._record_time(record)
-            if completed_at is None:
-                continue
-            task_dir = self._task_dir(run_id)
-            if completed_at <= input_cutoff:
-                input_dir = Path(record.get("input_dir", ""))
-                try:
-                    input_dir.resolve().relative_to(task_dir.resolve())
-                except ValueError:
-                    pass
-                else:
-                    if input_dir.is_dir():
-                        shutil.rmtree(input_dir, ignore_errors=True)
-                        removed_inputs += 1
-            if completed_at <= record_cutoff:
-                self._tasks.pop(run_id, None)
-                shutil.rmtree(task_dir, ignore_errors=True)
-                removed_records += 1
-        return {"inputs": removed_inputs, "records": removed_records}
+        """Reject legacy automatic deletion; retain compatibility without side effects."""
+        raise CleanupApprovalRequired("Automatic cleanup is disabled. Generate a model_cleanup_plan manifest, obtain explicit user confirmation, and perform a separate controlled maintenance task.")
 
     @staticmethod
     def public_record(record: dict[str, Any]) -> dict[str, Any]:

@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from auth import install_auth
+from runtime_paths import ModelRuntimePaths, resolve_runtime_path
 from model_runtime.nowcast_runtime import list_records, select_fixed_sequence
 from services.icing_prediction import IcingPredictionService
 from services.precipitation_nowcasting import NowcastService
@@ -32,7 +33,8 @@ from task_manager import ModelTaskManager, TaskNotFoundError
 
 
 BACKEND_DIR = Path(__file__).resolve().parent
-TASK_DATA_DIR = Path(os.getenv("MODEL_TASK_DATA_DIR", BACKEND_DIR / "data" / "model_runs")).resolve()
+TASK_DATA_DIR = resolve_runtime_path(os.getenv("MODEL_TASK_DATA_DIR"), default=BACKEND_DIR / "data" / "model_runs", service_cwd=Path.cwd())
+SERVICE_CWD = Path.cwd().resolve()
 OUTPUT_STATIC_DIR = (BACKEND_DIR / "outputs").resolve()
 MAX_FILE_BYTES = int(os.getenv("MODEL_MAX_FILE_BYTES", 100 * 1024 * 1024))
 MAX_TOTAL_BYTES = int(os.getenv("MODEL_MAX_TOTAL_BYTES", 1024 * 1024 * 1024))
@@ -139,6 +141,11 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     },
 }
 
+def _retain_unsubmitted_inputs(run_id: str) -> None:
+    """Keep failed/unregistered uploads for an explicit, reviewed cleanup."""
+    logger.warning("Input directory retained for user-reviewed cleanup: %s", run_id)
+
+
 async def submit_gfs_icing_task(*, trigger: str, cycle: str | None = None) -> dict[str, Any] | None:
     resolved_cycle = icing_service.resolve_gfs_cycle(cycle)
     if trigger == "scheduled" and task_manager.has_gfs_cycle(icing_service.model_id, resolved_cycle):
@@ -155,7 +162,7 @@ async def submit_gfs_icing_task(*, trigger: str, cycle: str | None = None) -> di
             input_files=[],
         )
     except Exception:
-        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        _retain_unsubmitted_inputs(run_id)
         raise
 
 
@@ -181,12 +188,6 @@ async def gfs_scheduler_loop() -> None:
     while True:
         await asyncio.sleep(seconds_until_next_gfs_scheduled_run())
         try:
-            task_manager.cleanup_model_artifacts(
-                icing_service.model_id,
-                input_retention_days=icing_service.settings.gfs.input_retention_days,
-                record_retention_days=icing_service.settings.gfs.result_retention_days,
-            )
-            icing_service.cleanup_expired_results()
             await submit_gfs_icing_task(trigger="scheduled")
         except Exception:  # noqa: BLE001 - keep scheduled forecast generation alive after one failed cycle.
             logger.exception("自动提交 GFS 覆冰任务失败")
@@ -195,12 +196,6 @@ async def gfs_scheduler_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await task_manager.start()
-    task_manager.cleanup_model_artifacts(
-        icing_service.model_id,
-        input_retention_days=icing_service.settings.gfs.input_retention_days,
-        record_retention_days=icing_service.settings.gfs.result_retention_days,
-    )
-    icing_service.cleanup_expired_results()
     scheduler_task: asyncio.Task[None] | None = None
     if icing_service.gfs_schedule_enabled:
         scheduler_task = asyncio.create_task(gfs_scheduler_loop(), name="gfs-icing-scheduler")
@@ -317,7 +312,7 @@ async def save_uploaded_files(
             names.append(safe_name)
             await upload.close()
     except Exception:
-        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        _retain_unsubmitted_inputs(run_id)
         raise
     return input_dir, names
 
@@ -387,7 +382,7 @@ def download_catalog_nowcast_inputs(
                         output.write(chunk)
                 names.append(safe_name)
     except Exception:
-        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        _retain_unsubmitted_inputs(run_id)
         raise
     return input_dir, names
 
@@ -483,6 +478,8 @@ def health() -> dict[str, Any]:
             "queue_size": task_manager.queue_size,
             "activity_schema": "model-local-activity-1",
             "active_task_count": task_manager.active_task_count,
+            "retention_cleanup": "user-confirmed-only",
+            "runtime_path_fingerprint": ModelRuntimePaths(SERVICE_CWD, TASK_DATA_DIR, icing_service.settings.output_root).fingerprint(),
         }
     )
 
@@ -549,7 +546,7 @@ async def create_model_run(
         else:
             raise ValueError(f"未配置模型任务校验：{model_id}")
     except Exception as exc:
-        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        _retain_unsubmitted_inputs(run_id)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     task = await task_manager.submit(
@@ -593,7 +590,7 @@ async def create_catalog_nowcast_run(
         if len(selected) != 5:
             raise ValueError("短临预报输入不是连续5帧。")
     except Exception as exc:
-        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        _retain_unsubmitted_inputs(run_id)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
@@ -610,7 +607,7 @@ async def create_catalog_nowcast_run(
             input_files=[record.path.name for record in selected],
         )
     except Exception:
-        shutil.rmtree(TASK_DATA_DIR / run_id, ignore_errors=True)
+        _retain_unsubmitted_inputs(run_id)
         raise
     return ok(task, message="数据库雷达数据已通过校验，短临预报任务已进入队列。")
 

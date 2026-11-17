@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -17,6 +16,8 @@ from model_packages.icing_prediction import IcingConfig, calculate_gfs_icing_thi
 
 from .gfs_source import GfsDownloadSettings, download_gfs_forecast, normalize_cycle
 from .input_contract import apply_input_contract
+from runtime_paths import resolve_runtime_path
+from cleanup_plan import CleanupApprovalRequired
 from .result_writer import write_icing_result
 from .state_store import IcingStateStore
 
@@ -52,7 +53,7 @@ class IcingSettings:
     @classmethod
     def from_env(cls) -> "IcingSettings":
         backend_dir = Path(__file__).resolve().parents[2]
-        output_root = Path(os.getenv("ICING_OUTPUT_DIR", backend_dir / "outputs" / "runs")).resolve()
+        output_root = resolve_runtime_path(os.getenv("ICING_OUTPUT_DIR"), default=backend_dir / "outputs" / "runs", service_cwd=Path.cwd())
         return cls(
             output_root=output_root,
             boundary_file=Path(os.getenv("ICING_BOUNDARY_FILE", Path(__file__).resolve().parent / "assets" / "jilin_boundary.geojson")).resolve(),
@@ -153,22 +154,8 @@ class IcingPredictionService:
         return normalize_cycle(cycle, self.settings.gfs)
 
     def cleanup_expired_results(self) -> int:
-        """Remove only completed icing products older than the configured retention."""
-        cutoff = datetime.now(timezone.utc) - timedelta(days=self.settings.gfs.result_retention_days)
-        removed = 0
-        for run_dir in self.settings.output_root.iterdir() if self.settings.output_root.is_dir() else []:
-            meta_file = run_dir / "meta.json"
-            if not run_dir.is_dir() or not meta_file.is_file():
-                continue
-            try:
-                metadata = json.loads(meta_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            modified = datetime.fromtimestamp(run_dir.stat().st_mtime, timezone.utc)
-            if metadata.get("model_id") == self.model_id and modified <= cutoff:
-                shutil.rmtree(run_dir, ignore_errors=True)
-                removed += 1
-        return removed
+        """Old call sites cannot implicitly authorize deletion of results."""
+        raise CleanupApprovalRequired("Result cleanup requires an exact inventory and explicit user confirmation; automatic deletion is disabled.")
 
     @staticmethod
     def validate_input(path: Path) -> None:
