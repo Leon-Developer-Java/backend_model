@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from cleanup_plan import CleanupApprovalRequired
+from forecast_products import ForecastProductIndex
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -18,8 +19,10 @@ class TaskNotFoundError(KeyError):
 
 
 class ModelTaskManager:
-    def __init__(self, services: dict[str, Any], data_root: Path) -> None:
+    def __init__(self, services: dict[str, Any], data_root: Path, *,
+                 products: ForecastProductIndex | None = None) -> None:
         self.services = services
+        self.products = products
         self.data_root = Path(data_root).resolve()
         self.data_root.mkdir(parents=True, exist_ok=True)
         self._tasks: dict[str, dict[str, Any]] = {}
@@ -33,6 +36,10 @@ class ModelTaskManager:
 
     async def start(self) -> None:
         self._load_existing_tasks()
+        if self.products is not None:
+            self.products.initialize()
+            for record in self._tasks.values():
+                self.products.publish(record)
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._worker_loop(), name="model-gpu-worker")
 
@@ -289,5 +296,7 @@ class ModelTaskManager:
                     if history:
                         history[-1]["error"] = str(exc)
                 self._save(record)
+                if self.products is not None and record["status"] == "succeeded":
+                    await asyncio.to_thread(self.products.publish, record)
             finally:
                 self._queue.task_done()

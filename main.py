@@ -25,8 +25,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from auth import install_auth
+from forecast_products import ForecastProductIndex, TABLES as PRODUCT_TABLES, utc_string
 from runtime_paths import ModelRuntimePaths, resolve_runtime_path
-from model_runtime.nowcast_runtime import list_records, select_fixed_sequence
+from model_runtime.nowcast_runtime import RADAR_COLORS, RADAR_THRESHOLDS, list_records, select_fixed_sequence
 from services.icing_prediction import IcingPredictionService
 from services.precipitation_nowcasting import NowcastService
 from task_manager import ModelTaskManager, TaskNotFoundError
@@ -43,12 +44,16 @@ UPLOAD_API_BASE = os.getenv("UPLOAD_API_BASE", "http://127.0.0.1:8003").rstrip("
 OUTPUT_STATIC_DIR.mkdir(parents=True, exist_ok=True)
 nowcast_service = NowcastService()
 icing_service = IcingPredictionService()
+product_index = ForecastProductIndex(
+    TASK_DATA_DIR.parent / "forecast_products", OUTPUT_STATIC_DIR,
+)
 task_manager = ModelTaskManager(
     {
         nowcast_service.model_id: nowcast_service,
         icing_service.model_id: icing_service,
     },
     TASK_DATA_DIR,
+    products=product_index,
 )
 logger = logging.getLogger(__name__)
 BEIJING_TIMEZONE = ZoneInfo("Asia/Shanghai")
@@ -430,6 +435,12 @@ def result_payload(run_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail="任务结果元数据缺失。")
 
     result = json.loads(meta_file.read_text(encoding="utf-8"))
+    if result.get("model_id") == nowcast_service.model_id and "colorbar" not in result:
+        colors = (RADAR_COLORS * 255).round().astype(int).tolist()
+        result["colorbar"] = {
+            "unit": "dBZ", "ticks": RADAR_THRESHOLDS[::2].tolist(),
+            "colors": [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in colors],
+        }
     provenance = dict(result.get("provenance") or {})
     provenance.update(
         {
@@ -492,6 +503,17 @@ def list_models() -> dict[str, Any]:
 @app.get("/api/models/{model_id}")
 def get_model(model_id: str) -> dict[str, Any]:
     return ok(model_descriptor(model_id))
+
+
+@app.get("/api/models/{model_id}/products")
+def list_forecast_products(
+    model_id: str, time_start: datetime | None = None, time_end: datetime | None = None,
+) -> dict[str, Any]:
+    if model_id not in PRODUCT_TABLES:
+        raise HTTPException(status_code=404, detail="该模型没有预测产品目录。")
+    if time_start and time_end and utc_string(time_start) > utc_string(time_end):
+        raise HTTPException(status_code=422, detail="结束时间不能早于开始时间。")
+    return ok({"items": product_index.list_products(model_id, time_start, time_end)})
 
 
 @app.post("/api/model-runs", status_code=202)
