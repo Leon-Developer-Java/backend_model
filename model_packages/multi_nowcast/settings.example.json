@@ -1,0 +1,18 @@
+{
+  "gpu": 1,
+  "timeout_seconds": 900,
+  "models": {
+    "forecast_cikm_dbz": {
+      "python": "/opt/conda/envs/nowcast/bin/python",
+      "code": "/srv/models/MS_DIMNet",
+      "weights": "/srv/weights/ckpt-26640.pt",
+      "data": "/srv/datasets/cikm.h5"
+    },
+    "forecast_njucpol_dualpol": {
+      "python": "/opt/conda/envs/work2/bin/python",
+      "code": "/srv/models/Work2/code/dual_formal_20261104",
+      "weights": "/srv/weights/best.pt",
+      "data": "/srv/datasets/nju_cpol_seq20_ordered_event_split.h5"
+    }
+  }
+}

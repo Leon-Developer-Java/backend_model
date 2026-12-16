@@ -1,0 +1,47 @@
+{
+  "datasets": {
+    "RadarCIKM": {"frame_interval_minutes": 6},
+    "KNMI": {"frame_interval_minutes": 5},
+    "NJU-CPOL": {"frame_interval_minutes": 6}
+  },
+  "models": {
+    "forecast_cikm_dbz": {
+      "label": "MS_DIMNet 单变量",
+      "domain": "RadarCIKM",
+      "channels": ["dBZ"],
+      "preprocessing": "cikm_test_h5_101_pad128_div255",
+      "history": 5,
+      "horizon": 10,
+      "unit": "归一化回波强度",
+      "version": "MS_DIMNet ckpt-26640 EMA",
+      "description": "RadarCIKM 单变量回波与相对高回波监测，使用与训练流程一致的 HDF5 测试样本。"
+    },
+    "forecast_njucpol_dualpol": {
+      "label": "Work2 双偏振",
+      "domain": "NJU-CPOL",
+      "channels": ["dBZ", "KDP", "ZDR"],
+      "preprocessing": "njucpol_event_h5_train_statistics",
+      "history": 10,
+      "horizon": 10,
+      "unit": "dBZ",
+      "version": "Work2 B_best epoch25",
+      "description": "NJU-CPOL 的配准双偏振观测，输出物理单位 dBZ，用于强回波覆盖与持续性研判。"
+    }
+  },
+  "archived_models": {
+    "forecast_knmi_dbz": {
+      "label": "DiffCast–SimVP 单变量",
+      "domain": "KNMI", "channels": ["dBZ"], "history": 6, "horizon": 12,
+      "unit": "归一化回波强度", "version": "DiffCast–SimVP ckpt-19780"
+    }
+  },
+  "cases": [
+    {"id":"CIKM-001","domain":"RadarCIKM","channels":["dBZ"],"preprocessing":"cikm_test_h5_101_pad128_div255","source":"sample_1","frames":15},
+    {"id":"CIKM-002","domain":"RadarCIKM","channels":["dBZ"],"preprocessing":"cikm_test_h5_101_pad128_div255","source":"sample_2","frames":15},
+    {"id":"CIKM-003","domain":"RadarCIKM","channels":["dBZ"],"preprocessing":"cikm_test_h5_101_pad128_div255","source":"sample_3","frames":15},
+    {"id":"NJU-216-000","domain":"NJU-CPOL","channels":["dBZ","KDP","ZDR"],"preprocessing":"njucpol_event_h5_train_statistics","source":"data_dir_216","start":0,"frames":20},
+    {"id":"NJU-217-000","domain":"NJU-CPOL","channels":["dBZ","KDP","ZDR"],"preprocessing":"njucpol_event_h5_train_statistics","source":"data_dir_217","start":0,"frames":20},
+    {"id":"NJU-218-000","domain":"NJU-CPOL","channels":["dBZ","KDP","ZDR"],"preprocessing":"njucpol_event_h5_train_statistics","source":"data_dir_218","start":0,"frames":20}
+  ],
+  "archived_cases": {"KNMI-001":"KNMI", "KNMI-002":"KNMI", "KNMI-003":"KNMI"}
+}

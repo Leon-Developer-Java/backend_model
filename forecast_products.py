@@ -13,6 +13,11 @@ from pathlib import Path
 NOWCAST = "precipitation_nowcasting"
 ICING = "icing_prediction"
 TABLES = {NOWCAST: "nowcast_forecast", ICING: "icing_result"}
+BUSINESS_TABLES = {
+    "pv_forecast": {"prediction": "pv_prediction", "decision": "pv_decision"},
+    "grid_galloping": {"prediction": "galloping_prediction"},
+    "multi_nowcast": {"prediction": "radar_replay_prediction"},
+}
 logger = logging.getLogger(__name__)
 
 
@@ -25,9 +30,10 @@ def utc_string(value: str | datetime) -> str:
 
 
 class ForecastProductIndex:
-    def __init__(self, directory: Path, output_root: Path):
+    def __init__(self, directory: Path, output_root: Path, *, task_root: Path | None = None):
         self.directory = directory
         self.output_root = output_root.resolve()
+        self.task_root = (task_root or directory.parent / "model_runs").resolve()
 
     def _connect(self, table: str):
         connection = sqlite3.connect(self.directory / f"{table}.sqlite3", timeout=10)
@@ -47,10 +53,75 @@ class ForecastProductIndex:
                     region TEXT, input_refs TEXT NOT NULL
                 )""")
                 db.execute(f"CREATE INDEX IF NOT EXISTS valid_time ON {table}(time_end, time_start)")
+        for tables in BUSINESS_TABLES.values():
+            for table in tables.values():
+                with self._connect(table) as db, db:
+                    db.execute(f"""CREATE TABLE IF NOT EXISTS {table} (
+                        product_id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL,
+                        title TEXT NOT NULL, mode TEXT NOT NULL, model_version TEXT,
+                        created_at TEXT NOT NULL, issue_time TEXT, time_start TEXT, time_end TEXT,
+                        frame_count INTEGER NOT NULL, region TEXT, input_refs TEXT NOT NULL
+                    )""")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS owner_time ON {table}(owner, created_at DESC)")
+
+    def _publish_business(self, record: dict, table: str):
+        run_id = record["run_id"]
+        spec = record["task_spec"]
+        with self._connect(table) as db, db:
+            if db.execute(f"SELECT 1 FROM {table} WHERE product_id=?", (run_id,)).fetchone():
+                return
+            root = (self.task_root / run_id / "product").resolve()
+            if root != Path(record["result_dir"]).resolve():
+                raise ValueError("Unexpected product directory")
+            meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+            if meta["model_id"] != record["model_id"] or meta["run_id"] != run_id:
+                raise ValueError("Product does not belong to this run")
+            for name in meta.get("artifacts", []):
+                path = (root / name).resolve()
+                path.relative_to(root)
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+            issue, start, end = (utc_string(meta[k]) if meta.get(k) else None
+                                 for k in ("issue_time", "time_start", "time_end"))
+            refs = {"params": spec["params"], "workbook_sha256": spec.get("workbook_sha256")}
+            db.execute(f"""INSERT INTO {table}
+                (product_id,owner,title,mode,model_version,created_at,issue_time,time_start,
+                 time_end,frame_count,region,input_refs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(product_id) DO NOTHING""", (
+                run_id, spec["owner"], meta["title"], spec["action"], meta.get("model_version"),
+                utc_string(record.get("finished_at") or record["submitted_at"]), issue, start, end,
+                len(meta["rows"]) if spec["action"] in {"power_predict", "forecast", "advance"} else 1,
+                meta.get("region"), json.dumps(refs, ensure_ascii=False),
+            ))
+
+    def list_business(self, model: str, owner: str, start: datetime | None, end: datetime | None):
+        items = []
+        lower = utc_string(start) if start else None
+        upper = utc_string(end) if end else None
+        for level, table in BUSINESS_TABLES[model].items():
+            # Research replays have relative frame numbers only. Never invent valid times.
+            with self._connect(table) as db:
+                rows = db.execute(f"""SELECT product_id, title, mode, model_version, created_at,
+                    issue_time, time_start, time_end, frame_count, region FROM {table}
+                    WHERE owner=? AND (? IS NULL OR COALESCE(time_end, created_at) >= ?)
+                      AND (? IS NULL OR COALESCE(time_start, created_at) <= ?)
+                    ORDER BY created_at DESC""", (owner, lower, lower, upper, upper))
+                items.extend({**row, "product": level} for row in rows)
+        return sorted(items, key=lambda item: item["created_at"], reverse=True)
 
     def publish(self, record: dict):
         model = record.get("model_id")
-        if record.get("status") != "succeeded" or model not in TABLES:
+        if record.get("status") != "succeeded":
+            return
+        if model in BUSINESS_TABLES:
+            table = BUSINESS_TABLES[model].get(record["task_spec"].get("product"))
+            if table:
+                try:
+                    self._publish_business(record, table)
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    logger.exception("Could not index business product %s", record.get("run_id"))
+            return
+        if model not in TABLES:
             return
         # A model run is immutable. Its existing run_id identifies version 1.
         table = TABLES[model]

@@ -21,10 +21,12 @@ from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from auth import install_auth
+from business_models import BUSINESSES, ActionRequest, BusinessModel, check_owner, require_owner
 from forecast_products import ForecastProductIndex, TABLES as PRODUCT_TABLES, utc_string
 from runtime_paths import ModelRuntimePaths, resolve_runtime_path
 from model_runtime.nowcast_runtime import RADAR_COLORS, RADAR_THRESHOLDS, list_records, select_fixed_sequence
@@ -45,10 +47,12 @@ OUTPUT_STATIC_DIR.mkdir(parents=True, exist_ok=True)
 nowcast_service = NowcastService()
 icing_service = IcingPredictionService()
 product_index = ForecastProductIndex(
-    TASK_DATA_DIR.parent / "forecast_products", OUTPUT_STATIC_DIR,
+    TASK_DATA_DIR.parent / "forecast_products", OUTPUT_STATIC_DIR, task_root=TASK_DATA_DIR,
 )
+business_services = {key: BusinessModel(key) for key in BUSINESSES}
 task_manager = ModelTaskManager(
     {
+        **business_services,
         nowcast_service.model_id: nowcast_service,
         icing_service.model_id: icing_service,
     },
@@ -264,6 +268,8 @@ def get_task_or_404(run_id: str) -> dict[str, Any]:
 
 
 def model_descriptor(model_id: str) -> dict[str, Any]:
+    if model_id in business_services:
+        return business_services[model_id].descriptor()
     model = MODEL_REGISTRY.get(model_id)
     if model is None:
         raise HTTPException(status_code=404, detail="专用模型不存在。")
@@ -451,6 +457,8 @@ def result_payload(run_id: str) -> dict[str, Any]:
         }
     )
     result["provenance"] = provenance
+    if record["model_id"] in BUSINESSES:
+        return result
     relative_run_dir = run_dir.resolve().relative_to(OUTPUT_STATIC_DIR).as_posix()
     base_url = f"/outputs/{relative_run_dir}/"
     for frame in result.get("frames", []):
@@ -497,7 +505,10 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/models")
 def list_models() -> dict[str, Any]:
-    return ok({"items": [model_descriptor(model_id) for model_id in MODEL_REGISTRY]})
+    items = [model_descriptor(key) for key in MODEL_REGISTRY]
+    items.extend({"id": key, "name": name, "status": "registered", "input": {"type": "business_action"}}
+                 for key, name in BUSINESSES.items())
+    return ok({"items": items})
 
 
 @app.get("/api/models/{model_id}")
@@ -507,13 +518,24 @@ def get_model(model_id: str) -> dict[str, Any]:
 
 @app.get("/api/models/{model_id}/products")
 def list_forecast_products(
-    model_id: str, time_start: datetime | None = None, time_end: datetime | None = None,
+    model_id: str, request: Request, time_start: datetime | None = None, time_end: datetime | None = None,
 ) -> dict[str, Any]:
-    if model_id not in PRODUCT_TABLES:
+    if model_id not in PRODUCT_TABLES and model_id not in BUSINESSES:
         raise HTTPException(status_code=404, detail="该模型没有预测产品目录。")
     if time_start and time_end and utc_string(time_start) > utc_string(time_end):
         raise HTTPException(status_code=422, detail="结束时间不能早于开始时间。")
+    if model_id in BUSINESSES:
+        owner = require_owner(request.state.model_user)
+        return ok({"items": product_index.list_business(model_id, owner, time_start, time_end)})
     return ok({"items": product_index.list_products(model_id, time_start, time_end)})
+
+
+@app.post("/api/model-runs/business/{model_id}", status_code=202)
+async def submit_business_run(model_id: str, body: ActionRequest, request: Request):
+    if model_id not in business_services:
+        raise HTTPException(404, "业务模型不存在。")
+    owner = require_owner(request.state.model_user)
+    return ok(await business_services[model_id].submit(task_manager, body, owner))
 
 
 @app.post("/api/model-runs", status_code=202)
@@ -645,22 +667,45 @@ async def create_gfs_icing_run(cycle: str | None = None) -> dict[str, Any]:
 
 
 @app.get("/api/model-runs")
-def list_model_runs(limit: int = 50) -> dict[str, Any]:
-    return ok({"items": task_manager.list(limit)})
+def list_model_runs(request: Request, limit: int = 50) -> dict[str, Any]:
+    return ok({"items": task_manager.list(limit, owner=request.state.model_user)})
 
 
 @app.get("/api/model-runs/{run_id}")
-def get_model_run(run_id: str) -> dict[str, Any]:
-    return ok(get_task_or_404(run_id))
+def get_model_run(run_id: str, request: Request) -> dict[str, Any]:
+    record = get_task_or_404(run_id)
+    check_owner(record, request.state.model_user)
+    return ok(record)
 
 
 @app.get("/api/model-runs/{run_id}/result")
-def get_model_run_result(run_id: str) -> dict[str, Any]:
+def get_model_run_result(run_id: str, request: Request) -> dict[str, Any]:
+    check_owner(get_task_or_404(run_id), request.state.model_user)
     return ok(result_payload(run_id))
 
 
+@app.get("/api/model-runs/{run_id}/artifacts/{index}")
+def business_file(run_id: str, index: int, request: Request):
+    record = get_task_or_404(run_id)
+    check_owner(record, request.state.model_user)
+    if record["model_id"] not in BUSINESSES or record["status"] != "succeeded":
+        raise HTTPException(404, "附件不存在。")
+    names = result_payload(run_id).get("artifacts", [])
+    if not 0 <= index < len(names):
+        raise HTTPException(404, "附件不存在。")
+    root = (TASK_DATA_DIR / run_id / "product").resolve()
+    path = (root / names[index]).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise HTTPException(404, "附件不存在。")
+    return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
+
 @app.post("/api/model-runs/{run_id}/cancel")
-def cancel_model_run(run_id: str) -> dict[str, Any]:
+def cancel_model_run(run_id: str, request: Request) -> dict[str, Any]:
+    record = get_task_or_404(run_id)
+    check_owner(record, request.state.model_user)
+    if record["status"] == "running" and record.get("task_spec", {}).get("action") == "train_model":
+        raise HTTPException(409, "个人模型已开始训练，无法在写入权重过程中取消。")
     try:
         return ok(task_manager.cancel(run_id), message="取消请求已处理。")
     except TaskNotFoundError:

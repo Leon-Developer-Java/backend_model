@@ -73,4 +73,5 @@ def install_auth(app, rules) -> None:
 
         if payload.get("role", 0) < required:
             return JSONResponse({"code": 403, "detail": "权限不足"}, status_code=403)
+        request.state.model_user = payload.get("sub")
         return await call_next(request)

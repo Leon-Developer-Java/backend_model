@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from cleanup_plan import CleanupApprovalRequired
-from forecast_products import ForecastProductIndex
+from forecast_products import BUSINESS_TABLES, ForecastProductIndex
+
+logger = logging.getLogger(__name__)
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -144,9 +147,11 @@ class ModelTaskManager:
             raise TaskNotFoundError(run_id)
         return self.public_record(record)
 
-    def list(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list(self, limit: int = 50, *, owner: str | None = None) -> list[dict[str, Any]]:
         records = sorted(
-            self._tasks.values(),
+            (record for record in self._tasks.values()
+             if record.get("model_id") not in BUSINESS_TABLES
+             or (owner and (record.get("task_spec") or {}).get("owner") == owner)),
             key=lambda item: item.get("submitted_at") or "",
             reverse=True,
         )
@@ -290,11 +295,19 @@ class ModelTaskManager:
                     record["progress"] = 100
                     record["finished_at"] = utc_now()
                     record["error_stage"] = "model_execution"
-                    record["error"] = str(exc)
+                    error = str(exc)
+                    if record["model_id"] in BUSINESS_TABLES and not (
+                        isinstance(exc, ValueError)
+                        or (isinstance(exc, FileNotFoundError) and exc.filename is None)
+                    ):
+                        # Keep unexpected paths, remote connection details and traces out of chat.
+                        logger.exception("Business model task %s failed", run_id)
+                        error = "业务任务执行失败，请按任务编号检查模型服务日志。"
+                    record["error"] = error
                     record["failed_stage"] = record.get("stage")
                     history = record.setdefault("stage_history", [])
                     if history:
-                        history[-1]["error"] = str(exc)
+                        history[-1]["error"] = error
                 self._save(record)
                 if self.products is not None and record["status"] == "succeeded":
                     await asyncio.to_thread(self.products.publish, record)
